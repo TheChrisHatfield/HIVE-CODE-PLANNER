@@ -8025,3 +8025,58 @@ def test_open_in_ide_passes_classic_only_to_cursor(tmp_path: Path, monkeypatch: 
         assert ("--classic" in launched["cmd"]) is classic
         assert launched["cmd"][0] == str(exe)
         assert launched["cmd"][-1] == str(project.resolve())
+
+
+def _update_log(pager: dict) -> str:
+    from hive_planner.launcher.app import HivePlannerApp
+
+    app = HivePlannerApp.__new__(HivePlannerApp)
+    app._pending_home_log = []
+    app._refresh_home_dashboard = lambda **_k: None  # type: ignore[method-assign]
+    app._deploy_handoff_done(
+        {"ok": True, "refresh_changed": True, "files_written": [], "files_kept": [], "files_unchanged": 2, "pager": pager}
+    )
+    return "\n".join(app._pending_home_log)
+
+
+def test_update_log_reports_added_pager_hooks_and_is_not_called_a_match() -> None:
+    joined = _update_log({"ok": True, "added": ["Stop", "SessionStart"], "repaired": []})
+    assert "Pager chat hooks added: Stop, SessionStart." in joined
+    assert "Approve them in /hooks" in joined and "restart chats that are already open" in joined
+    assert "already matches" not in joined
+
+
+def test_update_log_reports_repaired_pager_hooks() -> None:
+    joined = _update_log({"ok": True, "added": [], "repaired": ["Stop"]})
+    assert "Pager chat hooks pointed at this checkout again: Stop." in joined
+    assert "Approve them in /hooks" in joined
+    assert "already matches" not in joined
+
+
+def test_update_log_stays_quiet_when_the_pager_hooks_were_already_there() -> None:
+    joined = _update_log({"ok": True, "added": [], "repaired": []})
+    assert "Linked project already matches this Hive Planner." in joined
+    assert "Pager chat hooks" not in joined
+
+
+def test_update_log_says_when_the_pager_skill_was_copied() -> None:
+    assert "Pager skill added:" in _update_log({"ok": True, "added": [], "repaired": [], "skill": "added"})
+    assert "Pager skill" not in _update_log({"ok": True, "added": [], "repaired": []})
+
+
+def test_update_log_reports_pager_hooks_even_when_the_handoff_is_incomplete() -> None:
+    from hive_planner.launcher.app import HivePlannerApp
+
+    app = HivePlannerApp.__new__(HivePlannerApp)
+    app._pending_home_log = []
+    app._refresh_home_dashboard = lambda **_k: None  # type: ignore[method-assign]
+    app._deploy_handoff_done(
+        {
+            "ok": False,
+            "error": "Unified handoff incomplete - missing: docs/x.md",
+            "files_written": [],
+            "handoff": {"missing": ["docs/x.md"]},
+            "pager": {"ok": True, "added": ["Stop"], "repaired": []},
+        }
+    )
+    assert "Pager chat hooks added: Stop." in "\n".join(app._pending_home_log)

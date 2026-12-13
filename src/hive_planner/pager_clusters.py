@@ -21,7 +21,6 @@ The copies of one send share a new thread and a "<name>/<batch>" tag, so the who
 
 from __future__ import annotations
 
-import tomllib
 import uuid
 from pathlib import Path
 
@@ -51,7 +50,7 @@ def _edit(root: Path, change, operator_confirm: bool = False) -> dict:
     with pager._slot_lock(root, pager_onboard._CONFIG_LOCK):
         config = pager.load_config(root)
         text = change(pager_onboard._read_text(root), config)
-        loosened = _guard_seals(config, pager.parse_config(tomllib.loads(text)), operator_confirm)
+        loosened = _guard_seals(config, pager_onboard.parse_edited(text), operator_confirm)
         written = pager_onboard._write_config(root, text)
     if loosened:
         pager._log(root, "seal_change_permitted", changes=loosened)
@@ -164,7 +163,7 @@ def create(root: Path, name: str, *, mode: str = "all", members: list[str] | Non
         if gateway:
             text = pager_onboard.set_key_text(text, _TABLE, name, "gateway", pager_onboard.toml_str(gateway))
             # checked before the write: a refused create must leave no cluster behind to block the retry
-            _check_gateway_took(pager.parse_config(tomllib.loads(text)), name, gateway)
+            _check_gateway_took(pager_onboard.parse_edited(text), name, gateway)
         return text
 
     config = _edit(root, change, operator_confirm)
@@ -200,7 +199,7 @@ def configure(root: Path, name: str, *, mode: str | None = None, silo: bool | No
     with pager._slot_lock(root, pager_onboard._CONFIG_LOCK):
         config = pager.load_config(root)
         text = change(pager_onboard._read_text(root), config)
-        new = pager.parse_config(tomllib.loads(text))
+        new = pager_onboard.parse_edited(text)
         _check_gateway_took(new, name, gateway if not clear_gateway else None)
         loosened = _guard_seals(config, new, operator_confirm)
         config = pager_onboard._write_config(root, text)
@@ -215,7 +214,14 @@ def delete(root: Path, name: str, *, operator_confirm: bool = False) -> dict:
     def change(text: str, config: dict) -> str:
         if name not in config["clusters"]:
             raise pager.PagerError(f"no cluster {name!r}")
-        return pager_onboard.remove_table_text(text, name, _TABLE)
+        edited = pager_onboard.remove_table_text(text, name, _TABLE)
+        if name in pager_onboard.parse_edited(edited)["clusters"]:
+            # written as a dotted key or an inline table: there is no section to take out, and saying
+            # "deleted" would leave the cluster (and a seal) in force
+            raise pager.PagerError(
+                f"cannot delete cluster {name!r}: it is not written as a [{_TABLE}.{name}] section in "
+                f"{pager.CONFIG_NAME}, so nothing was changed. Remove it from the file by hand")
+        return edited
 
     _edit(root, change, operator_confirm)  # a parent that listed it keeps the name as dangling until prune drops it
     (_state_dir(root) / f"{name}.last").unlink(missing_ok=True)

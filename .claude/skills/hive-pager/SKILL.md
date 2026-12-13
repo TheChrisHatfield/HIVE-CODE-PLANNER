@@ -10,6 +10,10 @@ All commands run with the Bash tool. `PAGER` below means:
 
     py -3.11 -m hive_planner.pager
 
+If that is not found here, or it says there is no module named hive_planner, `PAGER` is the one line in the
+file `.hive/pager/command.txt` (Home → Update in the Hive Planner app writes it for this computer). Every card
+and brief the pager prints also names the full command to run.
+
 ## Join (only when asked)
 
 Join only when the user, the operator or a page asks you to. Never join on your own initiative.
@@ -17,7 +21,8 @@ Join only when the user, the operator or a page asks you to. Never join on your 
 1. If you were given a name, run `PAGER join <name>`. With no name, run `PAGER join`, and your agent id becomes
    your slot name.
 2. Report the line that starts with `joined:`. It holds your slot and your agent id; other agents can page either.
-3. If it says hooks are not installed, tell the user to run `PAGER install-hooks` once, approve the hooks in
+3. If it says hooks are not installed, tell the user to run `PAGER install-hooks` once (Home → Update in the Hive Planner app does the
+   same), approve the hooks in
    /hooks, and restart this chat. Do not edit settings files yourself.
 4. If the join is refused because the slot belongs to another chat, or this chat already has a slot, report the
    refusal. Use `--force` only when the user asks you to take the slot over or to move.

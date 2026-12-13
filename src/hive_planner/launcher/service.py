@@ -1806,15 +1806,75 @@ def run_update_linked_repo(
     Copy Hive-owned files only when their contents differ. Leave matching
     files alone, and leave customized project seeds (example specs and the
     candidates template) in place. Deploy agent handoff still refreshes
-    overlays only when the patch rev changes.
+    overlays only when the patch rev changes. It also installs the pager's chat hooks, its skill and its
+    instructions for agents in other IDEs (spec R121, R124), which is idempotent.
     """
-    return run_deploy_agent_handoff(
+    payload = run_deploy_agent_handoff(
         project_root,
         hive_planner_root=hive_planner_root,
         force=False,
         cl_runtime=cl_runtime,
         refresh_changed=True,
     )
+    target, error = linked_install_directory(project_root)
+    # `agent_handoff_mode` is set only once the deploy got past its project checks; an early failure
+    # (not a Hive project, a file that cannot be written) must not leave hooks behind in that folder
+    if not error and "agent_handoff_mode" in payload:
+        payload["pager"] = _update_pager_hooks(target, payload)
+        _update_pager_files(target, payload)
+    return payload
+
+
+def _update_pager_hooks(target: Path, result: dict) -> dict:
+    """Register the pager's chat hooks, the same step as `pager install-hooks` (spec R121). Idempotent: nothing
+    is written when the hooks are already there, and hooks a team keeps in the shared settings file are left
+    alone. A packaged build has no hook scripts, so that is a warning."""
+    from hive_planner import pager, pager_onboard
+
+    if pager_onboard.hooks_registered(target, True) and not pager_onboard.hooks_registered(target, False):
+        # a team registered them in the shared settings file: that file is theirs to edit, and a second copy in
+        # the local file would run each hook twice
+        return {"ok": True, "added": [], "repaired": [], "shared": True}
+    try:
+        done = pager_onboard.install_hooks(target)
+    except (pager.PagerError, OSError) as exc:
+        result.setdefault("warnings", []).append(f"Pager hooks not installed: {exc}")
+        return {"ok": False}
+    return {"ok": True, "added": done["added"], "repaired": done["repaired"]}
+
+
+def _update_pager_files(target: Path, result: dict) -> None:
+    """Put what tells an agent how to use the pager into the project (spec R121, R124). The hooks only wake a
+    chat. A Claude Code chat reads the skill; an agent in any other IDE reads the rule and command, which Hive
+    then copies into that IDE's own format; and the command for this computer goes into the pager's store,
+    which git ignores. They are Hive-owned files like the rules Update copies: written when missing or
+    different, with the project's earlier version kept beside the other replaced files. The skill needs working
+    hooks and this checkout; the instructions for other IDEs need neither."""
+    from hive_planner import pager, pager_onboard
+    from hive_planner.vendor_sync import keep_replaced_file
+
+    stats = {"backup_dir": result["backup_dir"]} if result.get("backup_dir") else {}
+
+    def keep(dest: Path) -> None:
+        keep_replaced_file(target, dest, stats)
+
+    written = result.setdefault("files_written", [])
+    if result["pager"]["ok"]:
+        try:
+            done = pager_onboard.install_skill(target, keep)
+        except (pager.PagerError, OSError) as exc:
+            result.setdefault("warnings", []).append(f"Pager skill not copied: {exc}")
+        else:
+            if done:
+                result["pager"]["skill"] = done
+                written.append(pager_onboard.SKILL_REL.as_posix())
+    try:
+        written.extend(rel for rel in pager_onboard.install_guides(target, keep) if rel not in written)
+        pager_onboard.note_command(target)
+    except (pager.PagerError, OSError) as exc:
+        result.setdefault("warnings", []).append(f"Pager instructions for other IDEs not written: {exc}")
+    if stats.get("backup_dir"):
+        result["backup_dir"] = stats["backup_dir"]
 
 
 @_then_refresh_agent_files

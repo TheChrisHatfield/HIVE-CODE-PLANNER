@@ -12,6 +12,24 @@ Authoritative stage tables: [`docs/delta/STAGE_ROADMAP.md`](docs/delta/STAGE_ROA
 
 ## [Unreleased]
 
+### Fixed
+
+- **Cluster commands no longer crash on a hand-written cluster.** A cluster written in `hive-pager.toml` as a dotted key or an inline table, without its own `[clusters.<name>]` section, made `cluster add`, `set`, `join` and the rest end in a Python error. They now refuse, say how to write the section, and change nothing. `cluster delete` and `nest unlink` no longer say they removed such an entry when it was still in the file.
+- **Two rare pager crashes found by a stress test.** When two programs wrote the same pager file at the same moment (for example Update running twice, or Update while a chat joined), the second could stop with a "file not found" error; the files themselves were always correct. And a pager command that read a mailbox at the instant the automatic cleanup was compacting it could stop with a "permission denied" error on Windows. Both now wait and carry on.
+- **A project's pager hooks no longer reach into the Hive checkout.** After Update, a project that no chat has joined yet has no `hive-pager.toml`, and its hooks used the pager of the folder the hook scripts sit in. With self-join set to automatic there, new chats in other projects joined the wrong pager. The hooks now stay in the chat's own project.
+
+### Added
+
+- **Pager hooks from the built app.** A built app that sits inside a source checkout uses that checkout's hook scripts, so it no longer warns that they are missing.
+
+### Changed
+
+- **Update sets up the pager.** Home > Update now registers the pager's chat hooks in each linked project, the same step as `pager install-hooks`, so an older project gets the pager by updating. It writes nothing when the hooks are already there, and the Home log says which hooks were added or pointed at this checkout again. Claude Code still asks you to approve new hooks in `/hooks`, and chats that are already open must restart to load them. Hooks kept in a project's shared `.claude/settings.json` are left alone.
+- **The pager works from any IDE's terminal.** Cards, briefs and wake lines used to name one command, `py -3.11 -m hive_planner.pager`, which fails in a terminal whose Python does not have Hive installed (an IDE's own virtual environment, another Python version, a machine with no `py` launcher). Hive now checks which form runs on this computer and prints that one. When none has Hive installed it prints `<python> "<checkout>/scripts/hive_pager.py"`, a new launcher that needs nothing installed. Set `HIVE_PAGER_CMD` to name the command yourself.
+- **Update tells agents in every IDE about the pager.** Home > Update writes a pager rule and a `hive-pager` command into the project and copies them into the format of each IDE the project is set up for (Cursor, VS Code and Visual Studio Copilot, Windsurf, JetBrains Junie, Claude Code). They say how to join from any IDE, read and answer a page, and use the MCP tools when no command runs. The exact command for this computer is kept in `.hive/pager/command.txt`, which git ignores.
+- **Update also copies the pager skill.** Home > Update puts `.claude/skills/hive-pager/SKILL.md` in the project, so a chat there that is asked to join the pager, page someone or leave knows the commands. If you edited the project's copy, your version is kept in `.hive/update-backups/`.
+- **Pager hooks pick a Python that works.** When the hooks are installed, Hive tries `py -3.11`, then the Python running Hive, then `py -3` and `python`, and uses the first that can run the pager (3.11 or newer). Hooks already installed are not changed.
+
 ---
 
 ## [1.4.0] - 2026-12-10

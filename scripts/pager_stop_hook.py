@@ -88,7 +88,7 @@ def main() -> int:
         return 0
     if won:
         # R100: one page at a time, each from its own short card
-        reason = (f"{len(won)} unread page(s) on slot {slot}; run `py -3.11 -m hive_planner.pager --root \"{ROOT}\" wait {slot} --one` and handle that "
+        reason = (f"{len(won)} unread page(s) on slot {slot}; run `{pager.command_for(ROOT)} wait {slot} --one` and handle that "
                   "page, then the next the same way")
         print(_reply(runtime, reason))
     else:

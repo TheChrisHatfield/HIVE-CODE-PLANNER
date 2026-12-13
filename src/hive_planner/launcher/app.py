@@ -8536,6 +8536,22 @@ class HivePlannerApp:
         if promote.get("ok") is False:
             self._queue_home_log("Promotion/spec-drift needs review before handoff.")
 
+    def _log_pager_update(self, result: dict) -> None:
+        """Say which pager chat hooks an update added or pointed at this checkout again (spec R121)."""
+        pager_result = result.get("pager") or {}
+        if pager_result.get("added"):
+            self._queue_home_log(f"Pager chat hooks added: {', '.join(pager_result['added'])}.")
+        if pager_result.get("repaired"):
+            self._queue_home_log(
+                f"Pager chat hooks pointed at this checkout again: {', '.join(pager_result['repaired'])}."
+            )
+        if pager_result.get("added") or pager_result.get("repaired"):
+            self._queue_home_log("  Approve them in /hooks, and restart chats that are already open (hooks load when a chat starts).")
+        if pager_result.get("skill"):
+            self._queue_home_log(
+                f"Pager skill {pager_result['skill']}: chats in this project can be asked to join the pager, page and leave."
+            )
+
     def _deploy_handoff_done(self, result: dict) -> None:
         if self._is_bg_error(result):
             self._queue_home_log(self._result_detail(result))
@@ -8563,6 +8579,7 @@ class HivePlannerApp:
             handoff = result.get("handoff") or {}
             for rel in handoff.get("missing") or []:
                 self._queue_home_log(f"  missing: {rel}")
+            self._log_pager_update(result)
             for warning in result.get("warnings", []):
                 self._queue_home_log(f"Warning: {warning}")
             for hint in result.get("hints", []):
@@ -8581,6 +8598,8 @@ class HivePlannerApp:
             kept = result.get("files_kept") or []
             unchanged = int(result.get("files_unchanged") or 0)
             repaired = bool(result.get("repair")) or bool(result.get("rosetta_repair"))
+            pager_done = result.get("pager") or {}
+            pager_changed = bool(pager_done.get("added") or pager_done.get("repaired"))
             if updated:
                 self._queue_home_log(
                     f"Updated {len(updated)} file(s) that differed from this Hive Planner."
@@ -8601,7 +8620,7 @@ class HivePlannerApp:
                 self._queue_home_log(
                     "Copied files already matched. Navigation or AGENTS.md was repaired."
                 )
-            else:
+            elif not pager_changed:
                 self._queue_home_log("Linked project already matches this Hive Planner.")
             if unchanged:
                 self._queue_home_log(f"Left {unchanged} file(s) unchanged (already the same).")
@@ -8622,6 +8641,7 @@ class HivePlannerApp:
             self._queue_home_log(f"  Rosetta navigation: {rosetta.get('detail')}")
             for rel in rosetta.get("patched") or []:
                 self._queue_home_log(f"    patched: {rel}")
+        self._log_pager_update(result)
         for warning in result.get("warnings", []):
             self._queue_home_log(f"Warning: {warning}")
         for hint in result.get("hints", []):

@@ -27,7 +27,7 @@ def main(argv: list[str]) -> int:
     from hive_planner.pager_onboard import hook_root
 
     pager._utf8_output()  # the wake text holds the project's path; the chat reads it as UTF-8
-    root = hook_root(REPO)  # the repo this chat is in, which need not be the one holding this script
+    root = hook_root(Path.cwd())  # the repo this chat is in, never the one holding this script
 
     if argv[1] == "--status":  # `pager_listen_hook.py --status <slot>`: exit 0 when the wake chain is live
         if len(argv) < 3:

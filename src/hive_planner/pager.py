@@ -581,6 +581,7 @@ _SLOT_CACHE: dict[str, tuple[int, list[dict], bytes, tuple | None]] = {}
 _SLOT_CACHE_LOCK = threading.Lock()
 _TAIL_BYTES = 256
 _STAMP_SETTLE_NS = 2_000_000_000  # older than this (well past any file-time granularity): the stamp is trusted
+_READ_TRIES = 20  # x 50 ms: about a second for a writer that is replacing a mailbox to finish
 
 
 def _stamp(st: os.stat_result) -> tuple:
@@ -588,12 +589,27 @@ def _stamp(st: os.stat_result) -> tuple:
 
 
 def _read_span(path: Path, start: int, end: int) -> bytes:
-    """The file's bytes from start up to end, in one open."""
+    """The file's bytes from start up to end, in one open.
+
+    Most reads hold no lock (a page checks its thread in every mailbox; roster, status and prune's plan read them
+    all). Windows refuses an open at the instant another process replaces the file, which is how prune compacts
+    a mailbox, so a refusal is tried again for about a second, as the config read is; before this the command
+    that lost the race ended in a traceback (stress test). A mailbox that prune moved away since the caller
+    looked reads as empty, like a missing one."""
     if end <= start:
         return b""
-    with path.open("rb") as fh:
-        fh.seek(start)
-        return fh.read(end - start)
+    for attempt in range(_READ_TRIES):
+        try:
+            with path.open("rb") as fh:
+                fh.seek(start)
+                return fh.read(end - start)
+        except FileNotFoundError:
+            return b""
+        except PermissionError:
+            if attempt == _READ_TRIES - 1:
+                raise  # not a passing replace: the file really cannot be read
+            time.sleep(0.05)
+    return b""  # not reached: the last try returns or raises
 
 
 def _parse_bytes(path: Path, new_raw: bytes, start: int, base: list[dict]) -> tuple[list[dict], int]:
@@ -806,12 +822,30 @@ def _notify(root: Path, slot: str, seq: int) -> None:
         _log(root, "notify_failed", slot=slot, seq=seq, error=str(exc))
 
 
+_command_base: str | None = None  # found once per process: finding it starts an interpreter
+
+
+def command_base() -> str:
+    """The pager command line without a folder, as text an agent in any IDE can run (R124). `HIVE_PAGER_CMD`
+    names it outright, for a setup the pager cannot guess (a container, `uv run`, a wrapper script); otherwise
+    it is the first form that runs on this machine (`pager_onboard.pager_command`)."""
+    global _command_base
+    given = os.environ.get("HIVE_PAGER_CMD", "").strip()
+    if given:
+        return given
+    if _command_base is None:
+        from hive_planner import pager_onboard
+
+        _command_base = pager_onboard.pager_command()
+    return _command_base
+
+
 def command_for(root: Path) -> str:
     """The pager command for this folder, as text an agent will run. PowerShell and bash read `$` and backticks
     inside double quotes (`$(...)` in a folder name would run), so such a path takes single quotes."""
     text = str(root)
     quote = "'" if ("$" in text or "`" in text) and "'" not in text else '"'
-    return f"py -3.11 -m hive_planner.pager --root {quote}{text}{quote}"
+    return f"{command_base()} --root {quote}{text}{quote}"
 
 
 def _wake_prompt(root: Path, slot: str) -> str:
@@ -1577,7 +1611,7 @@ def _diagnose(slot: str, cursor: int, latest, watching: bool, now: dt.datetime, 
                 else "idle listener (W4) live; nothing unread")
     if not watching and unread:
         return (f"{unread} page(s) waiting but no live reader: the agent's runtime must run "
-                f"`py -3.11 -m hive_planner.pager watch {slot}` as a Monitor (or wire the stop hook); the daemon re-pages and "
+                f"`{command_base()} watch {slot}` as a Monitor (or wire the stop hook); the daemon re-pages and "
                 f"escalates on schedule")
     if not watching:
         return "no live reader; no pages are waiting"

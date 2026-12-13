@@ -179,6 +179,53 @@ def test_torn_tail_is_skipped_and_next_write_repairs_it(tmp_path):
     assert valid == mailbox.stat().st_size
 
 
+def test_a_mailbox_read_waits_out_a_file_that_is_being_replaced(tmp_path, monkeypatch):
+    """Stress test: prune compacts a mailbox by replacing the file, and Windows refuses an open at that instant.
+    Most reads hold no lock (a page checks its thread in every mailbox; roster, status, prune's own plan), so the
+    command that read just then ended in a traceback. The read is tried again; a refusal that stays is raised."""
+    pager.append_record(tmp_path, "w5", dict(PAGE))
+    mailbox = pager.slot_mailbox(tmp_path, "w5")
+    real, calls = Path.open, {"n": 0, "busy": 2}
+
+    def busy(self, *args, **kwargs):
+        if self == mailbox:
+            calls["n"] += 1
+            if calls["n"] <= calls["busy"]:
+                raise PermissionError(13, "Permission denied")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", busy)
+    monkeypatch.setattr(pager.time, "sleep", lambda s: None)
+    pager._SLOT_CACHE.clear()
+    records, valid = pager.read_slot(mailbox)
+    assert [r["body"] for r in records] == ["hello"] and valid == mailbox.stat().st_size and calls["n"] == 3
+
+    pager._SLOT_CACHE.clear()
+    calls.update(n=0, busy=10**6)  # not a passing replace: the file really cannot be read
+    with pytest.raises(PermissionError):
+        pager.read_slot(mailbox)
+    assert calls["n"] == pager._READ_TRIES
+
+
+def test_a_mailbox_moved_away_between_the_look_and_the_read_is_empty(tmp_path, monkeypatch):
+    """Prune moves a retired slot's mailbox out of the store. A reader that saw the file an instant before gets
+    what a missing mailbox gives, not an error."""
+    pager.append_record(tmp_path, "w5", dict(PAGE))
+    mailbox = pager.slot_mailbox(tmp_path, "w5")
+    real = Path.open
+
+    def gone(self, *args, **kwargs):
+        if self == mailbox:
+            raise FileNotFoundError(2, "No such file or directory")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", gone)
+    for cached in (False, True):  # with and without an earlier read of it in this process
+        if not cached:
+            pager._SLOT_CACHE.clear()
+        assert pager.read_slot(mailbox) == ([], 0)
+
+
 def test_corrupt_middle_line_refuses_writes_to_that_slot_only(tmp_path):
     pager.append_record(tmp_path, "w5", dict(PAGE))
     mailbox = pager.slot_mailbox(tmp_path, "w5")

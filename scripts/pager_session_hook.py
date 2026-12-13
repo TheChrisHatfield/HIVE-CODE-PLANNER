@@ -43,7 +43,7 @@ def main(argv: list[str]) -> int:
     from hive_planner import pager
     from hive_planner.pager_onboard import hook_root
 
-    root = hook_root(REPO)
+    root = hook_root(Path.cwd())  # the repo this chat is in, never the one holding this script
 
     payload = _payload()
     session_id = str(payload.get("session_id") or "")
@@ -54,7 +54,8 @@ def main(argv: list[str]) -> int:
             auto_join(root, session_id, str(payload.get("source") or ""))
         except Exception:  # noqa: BLE001 - a hook never blocks the session
             pass
-    if argv[1] == "session-start" and not payload.get("agent_id"):
+    # A project the pager has never been used in has no store: nothing to prune, and no folder is made for it.
+    if argv[1] == "session-start" and not payload.get("agent_id") and pager.store_paths(root)["store"].is_dir():
         try:  # R105: throttled automatic prune (once per prune.every_hours), so the store never grows unbounded
             from hive_planner.pager_prune import auto
 

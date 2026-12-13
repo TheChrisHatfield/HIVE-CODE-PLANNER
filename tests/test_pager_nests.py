@@ -522,3 +522,22 @@ def test_a_ping_is_not_an_empty_bubble_in_messages(tmp_path: Path):
     (tmp_path / pager.CONFIG_NAME).write_text("[slots.a1]\n", encoding="utf-8")
     pager.page(tmp_path, "operator", "a1", "", kind="ping")
     assert [m["body"] for m in pager_chat.conversation(tmp_path, pager_chat.dm_key("a1"))["messages"]] == ["(ping)"]
+
+
+def test_unlink_never_reports_a_link_it_could_not_remove(tmp_path: Path):
+    """Review: a link written by hand as a dotted key has no [nests.<peer>] section to take out. `unlink` said
+    `unlinked` and the other repo could still page this one. It now refuses and changes nothing."""
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / pager.CONFIG_NAME).write_text("[slots.x]\n", encoding="utf-8")
+    here = tmp_path / "here"
+    here.mkdir()
+    config = here / pager.CONFIG_NAME
+    config.write_text(f"nests.other.root = {json.dumps(other.as_posix())}\n[slots.a]\n", encoding="utf-8")
+    before = config.read_bytes()
+    with pytest.raises(pager.PagerError, match="cannot unlink Nest 'other'.*nothing was changed"):
+        nests.unlink(here, "other")
+    assert config.read_bytes() == before and "other" in pager.load_config(here)["nests"]
+    config.write_text(f"[slots.a]\n[nests.other]\nroot = {json.dumps(other.as_posix())}\n", encoding="utf-8")
+    assert nests.unlink(here, "other") == {"unlinked": "other"}
+    assert pager.load_config(here)["nests"] == {}

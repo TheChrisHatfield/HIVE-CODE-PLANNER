@@ -90,7 +90,14 @@ def _write_peer(root: Path, peer: str, peer_root: Path | None) -> None:
         if peer_root is None:
             if peer not in config["nests"]:
                 raise pager.PagerError(f"no linked Nest {peer!r}")
-            return pager_onboard.remove_table_text(text, peer, "nests")
+            edited = pager_onboard.remove_table_text(text, peer, "nests")
+            if peer in pager_onboard.parse_edited(edited)["nests"]:
+                # a dotted key or an inline table has no section to take out: never report an unlink that
+                # left the other repo able to page this one
+                raise pager.PagerError(
+                    f"cannot unlink Nest {peer!r}: it is not written as a [nests.{peer}] section in "
+                    f"{pager.CONFIG_NAME}, so nothing was changed. Remove it from the file by hand")
+            return edited
         return pager_onboard.set_key_text(text, "nests", peer, "root", pager_onboard.toml_str(peer_root.as_posix()))
 
     with pager._slot_lock(root, pager_onboard._CONFIG_LOCK):

@@ -230,6 +230,8 @@ def test_every_installer_is_known_to_update() -> None:
         "install_agnostic_loop",  # _installed_features
         "install_ground_truth_mine",  # _installed_features
         "install_hooks",  # pager hooks run from Hive's own scripts, nothing is copied
+        "install_skill",  # the pager skill: Update copies it after the hooks (service._update_pager_files)
+        "install_guides",  # the pager rule and command for any IDE (service._update_pager_files)
     }
     assert found == handled, "New installer: add it to bootstrap._installed_features, then list it here"
 

@@ -573,3 +573,28 @@ def test_a_page_from_another_repo_opens_no_way_to_a_same_named_local_agent(tmp_p
     got = pager_nests.send(beta, "alpha:core", "dev", "hi")["records"][0]
     with pytest.raises(pager.PagerError, match="ask the user to open a gate"):
         clusters.page_cluster(alpha, "out", "qa", "x", reply_to=got["id"])
+
+
+@pytest.mark.parametrize("text", ['clusters.team.members = ["qa"]\n' + BASE,
+                                  BASE + '[clusters]\nteam = { members = ["qa"] }\n'])
+def test_a_cluster_written_by_hand_without_its_own_section_is_refused_cleanly(tmp_path: Path, text: str, capsys):
+    """Review: an edit adds a [clusters.team] section, which a dotted key or an inline table already declares.
+    That was a TOMLDecodeError traceback from every cluster command; now it is a refusal and nothing changes."""
+    (tmp_path / pager.CONFIG_NAME).write_text(text, encoding="utf-8")
+    assert pager.load_config(tmp_path)["clusters"]["team"]["members"] == ["qa"]
+    for change in (lambda: clusters.add(tmp_path, "team", ["dev"]),
+                   lambda: clusters.configure(tmp_path, "team", mode="any"),
+                   lambda: clusters.configure(tmp_path, "team", gateway="qa"),
+                   lambda: clusters.join(tmp_path, "team", "s-new")):
+        with pytest.raises(pager.PagerError, match="would not parse, so nothing was changed"):
+            change()
+    assert pager.main(["--root", str(tmp_path), "cluster", "add", "team", "dev"]) == pager.EXIT_REFUSED
+    assert "refused:" in capsys.readouterr().err
+    got = mcp_server._tool_pager_cluster({"action": "add", "name": "team", "members": ["dev"], "root": str(tmp_path)})
+    assert got["ok"] is False and "would not parse" in got["error"]
+    # delete has no section to take out: it said `deleted` and left the cluster (and any seal) in force
+    before = (tmp_path / pager.CONFIG_NAME).read_bytes()
+    with pytest.raises(pager.PagerError, match="cannot delete cluster 'team'.*nothing was changed"):
+        clusters.delete(tmp_path, "team")
+    assert (tmp_path / pager.CONFIG_NAME).read_bytes() == before
+    assert pager.load_config(tmp_path)["clusters"]["team"]["members"] == ["qa"]
