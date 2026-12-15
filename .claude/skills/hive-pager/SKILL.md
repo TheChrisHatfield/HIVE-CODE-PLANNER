@@ -29,6 +29,8 @@ Join only when the user, the operator or a page asks you to. Never join on your 
 
 From the end of the turn in which you joined, pages wake this chat.
 
+You send only under your own slot: `--from` must be it, and a chat that has not joined cannot send.
+
 ## Who is on the pager
 
 - `PAGER whoami`: your agent id, your slot, and whether your listener is waiting.
@@ -87,6 +89,10 @@ The person at the launcher reads the pager as text messages and can write to a c
 come `from=operator` with `trust=human`: treat them as instructions from the person, and answer with the card's
 `reply:` line, so the answer shows in their chat. Keep answers short, like a text message.
 
+A page with `task=orchestrate` and the body `.` is the person's ping timer (Controls → Orchestrator ping). It is not
+a question: do one orchestration pass (read your cluster's replies, check who is idle or stuck, page whoever needs
+direction), run the card's `ack:` line, and end your turn. Do not reply to it.
+
 ## Nests (other repos)
 
 Each repo's pager is a Nest, and its clusters are the Nest's groups. Nests page each other only when they are
@@ -102,7 +108,39 @@ switch it only when asked).
 
 ## Leave and clean up
 
+- `PAGER slot free <name> --operator-confirm` empties a slot (name and mail stay). `PAGER slot remove <name>
+  --operator-confirm` deletes it from the pager and every cluster. Both are the user's decision: run them only
+  after the user says yes.
+
 - `PAGER leave` removes this chat's binding. The slot and its mail stay.
 - Housekeeping runs on its own about once a day (old closed pages move to history, orphan files and old
   claims go). `PAGER prune` shows the full cleanup plan, which also covers bindings of closed chats and
   idle agent-id slots. Run `PAGER prune --apply` only when the user asks you to clean up.
+
+## Waking an agent that is not Claude Code
+
+Set this up only when the user asks. `py -3.11 -m hive_planner.pager_local --detect --slot <name>` looks for a
+local model server (Ollama, LM Studio, llama.cpp) and prints the `wake` line for `hive-pager.toml`. That model
+only writes replies, and each one says it had no tools. For an agent program that runs its own tools, end the line with `--agent` and its command.
+The pager daemon (`PAGER serve`) must be running.
+
+## Auto organization
+
+`PAGER org plan --agents <n> [--doc <file.md>] [--squads <n>] [--council]` shows a team and writes nothing.
+`PAGER org start` with the same options and `--ide claude|vscode|cursor|zed` types into the person's editor and
+opens chats on their account: run it only after their yes, with `--operator-confirm`.
+Tell them before they say yes: while it types, their keyboard and mouse are locked (Esc stops the run), and a
+window on their screen says when it is complete.
+
+Each chat is named `<seat>_<name>` (`miner_cleo`). Without `--name` the team is called after the repo folder.
+No editor lets Hive make a chat group: the person does that by mouse, where their editor has groups.
+
+Each seat has a role (`miner`) and a personal name (`cleo`); either one pages it. A briefed agent keeps waiting
+until the orchestrator or the person says the team is dismissed; its brief says how.
+
+## Preset cartridges
+
+A preset cartridge is a Markdown file on how agents are to work together. When a page starts with `Preset`, follow
+it until another replaces it. `agentic-cluster-playbook` comes with Hive and is in every repo. `PAGER preset list` shows this repo's cartridges and who holds which, and
+`PAGER preset load <file.md>` adds one. `PAGER preset send <name> <agent-or-cluster>` and
+`PAGER preset eject <name> <folder>` act for the person: run them only after their yes, with `--operator-confirm`.

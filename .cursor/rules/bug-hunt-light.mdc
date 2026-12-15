@@ -1,0 +1,17 @@
+---
+description: Run the light bug loop when the person says bug hunt light or light bug hunt
+alwaysApply: true
+---
+
+<!-- Written by Hive Planner bug-hunt-light. Edits are replaced. -->
+
+# Bug hunt light trigger
+
+A request that puts "light" (or "lite", "lightweight") together with "bug hunt", in any order ("bug hunt light",
+"light bug hunt", "bug-hunt-light", "/bug-hunt-light"), means this loop. It is not the full bug hunt: do not read
+or follow the full hunt's script or rule for it.
+
+- If the message names a `RUN` file in `.hive/bug-hunt-light/` (the Run button does), read that file and follow it.
+- Otherwise read `.cursor/commands/bug-hunt-light.md` and follow it.
+
+A question about the loop, or a request to stop, review, or change it, does not start it.

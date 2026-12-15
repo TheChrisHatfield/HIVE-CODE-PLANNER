@@ -1,8 +1,10 @@
 """Stop hook: wait the bug-hunt pause, then start the next inference pass.
 
-Ranking imports hive_planner.bug_hunt. install_bug_hunt copies this file to
-`.cursor/hooks/bug_hunt_continue.py`.
-Stdout is always JSON (`{}` or `{"followup_message": ...}`).
+Ranking imports hive_planner.bug_hunt. install_bug_hunt copies this file into the project:
+`.cursor/hooks/` for Cursor, `.hive/bug-hunt/` for every other host (bug-hunt R16).
+`--host` names who is calling: cursor (default), claude, codex, copilot, or manual.
+A hook's stdout is always JSON, in that host's words. `--host manual` is run by the agent
+itself where there is no hook, and prints plain text.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ RECOVERY_LENSES = (
 )
 FOLLOWUP_MESSAGE = (
     "The bug hunt is still running. This is the next inference pass. "
-    "Read .cursor/commands/bug-hunt.md and do one iteration, then end the turn. "
+    "Read .hive/bug-hunt/AGENT_PROMPT.md and do one iteration, then end the turn. "
     "Open the first file in .hive/bug-hunt/rank-pass.json. "
     "Do not ask whether to continue. "
     "At the end, write .hive/bug-hunt/continue.json with file, scenario, outcome, "
@@ -39,6 +41,14 @@ FOLLOWUP_MESSAGE = (
     "The stop hook appends the rank row before it treats active false as a stop."
 )
 _ABORT_STATUSES = {"aborted", "cancelled", "canceled", "error"}
+OWNER_REL = Path(".hive") / "bug-hunt" / "owner.json"
+# A chat keeps its hunt this long past the pause without a reply ending. Then another chat may take it.
+_OWNER_SECONDS = 7200
+_HOSTS = ("cursor", "claude", "codex", "copilot", "manual")
+_START_CONTEXT = (
+    "The user asked for a bug hunt. Read .hive/bug-hunt/AGENT_PROMPT.md and do one iteration "
+    "of that script, then end the turn."
+)
 
 
 def _is_active(value: object) -> bool:
@@ -350,11 +360,21 @@ def _record_recovery_after_append(root: Path, state: dict) -> tuple[dict, bool]:
 
 def find_hunt_root(start: Path | None = None) -> Path:
     """Repo that holds the continue file. Do not cross into a parent project."""
+    if start is None:
+        # The shared copy sits at <root>/.hive/bug-hunt/. An agent may have changed into a
+        # nested repository, or out of the project, before its hook runs.
+        home = Path(__file__).resolve().parent
+        if home.name == "bug-hunt" and home.parent.name == ".hive":
+            return home.parent.parent
     current = (start or Path.cwd()).resolve()
     for candidate in (current, *current.parents):
         if (candidate / CONTINUE_REL).is_file():
             return candidate
-        if (candidate / ".git").exists() or (candidate / ".cursor" / "hooks.json").is_file():
+        if (
+            (candidate / ".git").exists()
+            or (candidate / ".cursor" / "hooks.json").is_file()
+            or (candidate / ".hive" / "bug-hunt" / "AGENT_PROMPT.md").is_file()
+        ):
             return candidate
     return current
 
@@ -640,6 +660,10 @@ def apply_continue(root: Path, *, sleep) -> dict:
         if not isinstance(state, dict):
             return {}
         abandoned = _resume_abandoned(state)
+        if "resume_pid" in state and not abandoned:
+            # Another hook is inside the pause for this pass. An editor that also loads another
+            # editor's hooks runs both on one reply, and only one of them may save the row.
+            return {}
         if not _is_active(state.get("active")) and not abandoned:
             # A pass that wrote active false still reviewed its file. Its row is
             # kept when the pass judged a stop the hook's own test does not see.
@@ -809,41 +833,186 @@ def _status(raw: str) -> str:
     return str(parsed.get("status") or "").strip().lower()
 
 
-def main() -> int:
+def _payload_dict(raw: str) -> dict:
     try:
-        raw = sys.stdin.read() if not sys.stdin.isatty() else ""
-        prompt = _prompt_text(raw)
-        if prompt is not None:
-            try:
-                from hive_planner.bug_hunt import advance_rank_pass, is_bug_hunt_request
+        parsed = json.loads(raw) if raw.strip() else {}
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
-                if is_bug_hunt_request(prompt):
-                    hunt_root = find_hunt_root()
-                    if hunt_waiting(hunt_root):
-                        # A hunt is between two passes. Its token, queue, and
-                        # counts stay as they are.
-                        print(
-                            "[bug_hunt_continue] a hunt is waiting its pause; this request does not reset it.",
-                            file=sys.stderr,
-                        )
-                    else:
-                        try:
-                            reset_hunt_counters(hunt_root)
-                        except Exception as exc:
-                            print(f"[bug_hunt_continue] hunt start reset failed: {exc}", file=sys.stderr)
-                        advance_rank_pass(hunt_root, None, fresh=True)
-            except Exception as exc:
-                print(f"[bug_hunt_continue] hunt start rank failed: {exc}", file=sys.stderr)
-            print(json.dumps({}), flush=True)
-            return 0
-        if _status(raw) in _ABORT_STATUSES:
-            consume_continue(find_hunt_root())
-            print(json.dumps({}), flush=True)
-            return 0
-        payload = apply_continue(find_hunt_root(), sleep=time.sleep)
-        print(json.dumps(payload), flush=True)
+
+def _session_of(payload: dict) -> str:
+    """The calling chat: Claude and Codex send session_id, Copilot sessionId, Cursor conversation_id."""
+    for key in ("conversation_id", "session_id", "sessionId"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def _claim(root: Path, host: str, session: str) -> None:
+    try:
+        _write_state(root / OWNER_REL, {"host": host, "session": session, "at": time.time()})
+    except OSError as exc:
+        print(f"[bug_hunt_continue] hunt owner was not saved: {exc}", file=sys.stderr)
+
+
+def _release(root: Path) -> None:
+    try:
+        (root / OWNER_REL).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _owned_elsewhere(root: Path, host: str, session: str) -> bool:
+    """True when another chat holds this hunt. Its replies and aborts are not ours to act on."""
+    owner = _read_state(root / OWNER_REL)
+    if not owner:
+        return False
+    at = owner.get("at")
+    if not isinstance(at, (int, float)) or isinstance(at, bool):
+        return False
+    state = _read_state(root / CONTINUE_REL) or {}
+    pause = _coerce_pause(state.get("pause_seconds")) or 0
+    if time.time() - at > pause + _OWNER_SECONDS:
+        return False
+    if owner.get("host") != host:
+        return True
+    theirs = owner.get("session")
+    return bool(theirs) and bool(session) and theirs != session
+
+
+def _start_hunt(root: Path) -> None:
+    """Reset the counts and queue the first pass, unless a hunt is between two passes."""
+    from hive_planner.bug_hunt import advance_rank_pass
+
+    try:
+        reset_hunt_counters(root)
+    except Exception as exc:
+        print(f"[bug_hunt_continue] hunt start reset failed: {exc}", file=sys.stderr)
+    advance_rank_pass(root, None, fresh=True)
+
+
+def _on_prompt(prompt: str, host: str, session: str) -> dict:
+    """A hunt request starts one. Returns what the host should add to the chat."""
+    # Codex and Copilot send the stop hook's own instruction back as the next prompt.
+    if prompt.startswith(FOLLOWUP_MESSAGE[:40]):
+        return {}
+    try:
+        from hive_planner.bug_hunt import is_bug_hunt_request
+
+        if not is_bug_hunt_request(prompt):
+            return {}
+        root = find_hunt_root()
+        if hunt_waiting(root):
+            # A hunt is between two passes. Its token, queue, and counts stay as they are.
+            print(
+                "[bug_hunt_continue] a hunt is waiting its pause; this request does not reset it.",
+                file=sys.stderr,
+            )
+            return {}
+        _claim(root, host, session)
+        _start_hunt(root)
+    except Exception as exc:
+        print(f"[bug_hunt_continue] hunt start rank failed: {exc}", file=sys.stderr)
+        return {}
+    if host not in ("claude", "codex"):
+        # Cursor has an always-on rule and Copilot an instructions file. Copilot also drops
+        # context added by a hook from a config file.
+        return {}
+    return {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": _START_CONTEXT}}
+
+
+def _on_stop(raw: str, host: str, session: str) -> dict:
+    root = find_hunt_root()
+    if _owned_elsewhere(root, host, session):
+        return {}
+    if _status(raw) in _ABORT_STATUSES:
+        consume_continue(root)
+        _release(root)
+        return {}
+    if _is_active((_read_state(root / CONTINUE_REL) or {}).get("active")):
+        _claim(root, host, session)
+    payload = apply_continue(root, sleep=time.sleep)
+    message = payload.get("followup_message")
+    if not message:
+        if not hunt_waiting(root):
+            _release(root)
+        return {}
+    _claim(root, host, session)
+    return payload if host == "cursor" else {"decision": "block", "reason": message}
+
+
+def _manual(start: bool) -> int:
+    """The agent runs this itself where no hook exists. Plain text in place of a hook payload."""
+    root = find_hunt_root()
+    # Neither a start nor a step may cancel a pass that is waiting.
+    if hunt_waiting(root):
+        print("This hunt is already waiting between two passes. Nothing changed. Stop here.")
         return 0
-    except Exception as exc:  # noqa: BLE001 — Cursor hooks must fail open with JSON
+    if start:
+        _claim(root, "manual", "")
+        _start_hunt(root)
+        print("The files are queued. Read .hive/bug-hunt/AGENT_PROMPT.md and do one iteration.")
+        return 0
+    if _owned_elsewhere(root, "manual", ""):
+        print("Another chat holds this hunt. Nothing changed. Stop here. --start begins a new hunt instead.")
+        return 0
+    message = apply_continue(root, sleep=time.sleep).get("followup_message")
+    if not message:
+        _release(root)
+        print("The bug hunt has ended.")
+        return 0
+    _claim(root, "manual", "")
+    print(message)
+    return 0
+
+
+def _read_payload_text() -> str:
+    """Editors send UTF-8. A Windows pipe would otherwise be read in the console code page."""
+    if sys.stdin.isatty():
+        return ""
+    reconfigure = getattr(sys.stdin, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(encoding="utf-8-sig", errors="replace")
+    return sys.stdin.read()
+
+
+def _host_arg(argv: list[str]) -> str:
+    for index, item in enumerate(argv[:-1]):
+        if item == "--host" and argv[index + 1] in _HOSTS:
+            return argv[index + 1]
+    return "cursor"
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    host = _host_arg(args)
+    if host == "manual":
+        # The instruction can quote source lines the console code page cannot print.
+        reconfigure = getattr(sys.stdout, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="replace")
+        try:
+            return _manual("--start" in args)
+        except Exception as exc:  # noqa: BLE001 - the agent reads why and stops
+            print(f"The bug hunt could not continue: {exc}")
+            return 1
+    try:
+        raw = _read_payload_text()
+        data = _payload_dict(raw)
+        # Cursor can also load Claude's hooks. Its own entry answers for it.
+        if host != "cursor" and "cursor_version" in data:
+            if (find_hunt_root() / ".cursor" / "hooks" / "bug_hunt_continue.py").is_file():
+                print(json.dumps({}), flush=True)
+                return 0
+            host = "cursor"
+        session = _session_of(data)
+        prompt = _prompt_text(raw)
+        result = _on_stop(raw, host, session) if prompt is None else _on_prompt(prompt, host, session)
+        print(json.dumps(result), flush=True)
+        return 0
+    except Exception as exc:  # noqa: BLE001 — hooks must fail open with JSON
         print(f"[bug_hunt_continue] failed: {exc}", file=sys.stderr)
         print(json.dumps({}), flush=True)
         return 0

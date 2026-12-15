@@ -1,0 +1,11 @@
+.cursor-plugin/plugin.json
+LICENSE
+README.md
+WORKFLOW.md
+agents/agents-memory-updater.md
+assets/avatar.png
+hooks/continual-learning-stop.py
+hooks/continual-learning-stop.ts
+hooks/hive_notify.py
+hooks/hooks.json
+skills/continual-learning/SKILL.md
