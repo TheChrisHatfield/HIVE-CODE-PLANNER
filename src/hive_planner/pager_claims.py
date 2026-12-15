@@ -106,6 +106,17 @@ def claim_unread(root: Path, name: str, path: str, **trace: str) -> list[dict]:
     return [c for c in (claim(root, slot, r, path, **trace) for r in unread) if c["won"]]
 
 
+def forget(root: Path, page_ids: set[str]) -> None:
+    """R125: drop the wake claims of these pages, so the chat that now holds their slot can be woken for them."""
+    folder = claims_dir(root)
+    for entry in folder.iterdir() if page_ids and folder.is_dir() else []:
+        if entry.name.split(".", 1)[0] in page_ids:
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+
+
 def _open_ids(root: Path) -> set[str] | None:
     """Ids of every open page in every mailbox, or None when a mailbox cannot be read (prune nothing then)."""
     found: set[str] = set()

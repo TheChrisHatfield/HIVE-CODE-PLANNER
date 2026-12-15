@@ -44,7 +44,7 @@ hive_planner = [
     "bootstrap_templates/.cursor/**/*",
     "vendor_templates/**/*",
     "vendor_templates/continual-learning/.cursor-plugin/*",
-    "browser_extension/**/*",
+    "browser_extension/**/*", "preset_templates/*.md",
 ]
 
 [tool.pytest.ini_options]

@@ -1,0 +1,79 @@
+{
+  "manifest_version": 3,
+  "name": "Hive Chat Capture",
+  "version": "2.2.0",
+  "description": "Send a web chat (ChatGPT, Claude, Gemini and other chat sites) to Hive Planner's context library.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*",
+    "https://claude.ai/*",
+    "https://gemini.google.com/*",
+    "https://www.perplexity.ai/*",
+    "https://perplexity.ai/*",
+    "https://copilot.microsoft.com/*",
+    "https://grok.com/*",
+    "https://chat.mistral.ai/*",
+    "https://chat.deepseek.com/*",
+    "https://poe.com/*",
+    "https://chat.qwen.ai/*",
+    "https://kimi.com/*",
+    "https://www.kimi.com/*",
+    "https://huggingface.co/chat/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "Download a chat, or send it to Hive Planner"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://chatgpt.com/share/*",
+        "https://chatgpt.com/c/*",
+        "https://chatgpt.com/g/*/share/*",
+        "https://chatgpt.com/g/*/c/*",
+        "https://chat.openai.com/share/*",
+        "https://chat.openai.com/c/*",
+        "https://chat.openai.com/g/*/share/*",
+        "https://chat.openai.com/g/*/c/*",
+        "https://claude.ai/*",
+        "https://gemini.google.com/*",
+        "https://www.perplexity.ai/*",
+        "https://perplexity.ai/*",
+        "https://copilot.microsoft.com/*",
+        "https://grok.com/*",
+        "https://chat.mistral.ai/*",
+        "https://chat.deepseek.com/*",
+        "https://poe.com/*",
+        "https://chat.qwen.ai/*",
+        "https://kimi.com/*",
+        "https://www.kimi.com/*",
+        "https://huggingface.co/chat/*"
+      ],
+      "js": [
+        "content/markdown.js",
+        "content/scroll.js",
+        "content/api.js",
+        "content/adapters.js",
+        "content/content.js"
+      ],
+      "css": [
+        "content/styles.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

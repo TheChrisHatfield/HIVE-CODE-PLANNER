@@ -36,6 +36,24 @@ ACTIONS: dict[str, str] = {
     "launcher.status": "Portable flag, pid, active project, hive root.",
     "launcher.catalog": "Allow-listed actions and home-button ids.",
     "launcher.home": "Same as a Home button. Args: action_id.",
+    "ui.regions": "Named parts of the window: window, each tab (home, controls, projects, settings), voice, header.",
+    "ui.tab": "Open a dashboard tab. Args: name.",
+    "ui.tree": "Widgets on screen: path, class, text, value, state, box. Args: region or under (path), kinds (list), shown (bool).",
+    "ui.read": "Widgets matching text / path / kind, with their values. Read-only. Args also: region.",
+    "ui.click": "Press a button the way a click does. Args: text or path (and kind, index, region).",
+    "ui.set": "Set an entry, spinbox, drop-down, text box or check box. Args: text or path, value (and region).",
+    "ui.scroll": "Scroll a page so a widget is in view. Args: text or path (and region).",
+    "ui.state": "Plain attributes of the app or of a part such as voice_panel, voice_controller, _pager_panel.org. Args: part.",
+    "ui.diag": "What a panel knows, by nested name (controls, controls.blocks, home.projects, ...). Read-only. Args: name (omit to list, `all` for every part), deep.",
+    "diag.pulse": "Does the window answer? Latency of one empty job on its thread. Works with a hung window. Args: timeout.",
+    "diag.threads": "Every thread and the top of its stack. Works with a hung window. Args: depth.",
+    "diag.emergency": "Pulse, threads, recorded errors and dialogs, controls tried; panel summary if the window answers. Works with a hung window.",
+    "ctl.list": "Named controls with risk (safe, guarded) and arguments, and the control mode.",
+    "ctl.run": "Run a named control. Args: name, arguments, confirm (needed for guarded).",
+    "ctl.log": "The controls tried through MCP, refused or run. Args: limit.",
+    "ctl.mode": "Read or set the control mode: read_only, safe, full. Raising it needs confirm. Args: mode, confirm.",
+    "ui.dialogs": "Dialogs the launcher showed. Args: policy (off, auto_yes, auto_no), clear.",
+    "ui.errors": "Exceptions raised in Tk callbacks since start. Args: clear.",
 }
 
 Dispatch = Callable[[str, dict[str, Any]], dict[str, Any]]
@@ -586,6 +604,12 @@ def start_agent_control(app: Any) -> AgentControlServer:
     hive_root = default_hive_root()
     server = AgentControlServer(hive_root, lambda action, args: dispatch_app_action(app, action, args))
     server.start()
+    try:
+        from hive_planner.launcher import ui_probe
+
+        ui_probe.install(app.root)  # dialogs and callback errors are kept from the start
+    except Exception:  # noqa: BLE001 - diagnostics never stop the launcher
+        pass
     return server
 
 
@@ -610,14 +634,40 @@ def _marshal(app: Any, fn: Callable[[], dict[str, Any]], timeout: float = 60.0) 
         finally:
             done.set()
 
-    try:
-        after(0, wrapped)
-    except Exception as exc:
-        return {"ok": False, "error": str(exc) or "launcher_ui_gone"}
+    def post() -> None:
+        # Tk makes a call from another thread wait until the window's own thread takes it, so with a hung window
+        # `after` itself never returns. Posting from a helper keeps the timeout below true.
+        try:
+            after(0, wrapped)
+        except Exception as exc:
+            box["payload"] = {"ok": False, "error": str(exc) or "launcher_ui_gone"}
+            done.set()
+
+    threading.Thread(target=post, name="hive-agent-post", daemon=True).start()
     if not done.wait(timeout):
         return {"ok": False, "error": "launcher_ui_timeout"}
     payload = box.get("payload")
     return payload if isinstance(payload, dict) else {"ok": False, "error": "invalid_dispatch"}
+
+
+OFF_UI_ACTIONS = frozenset({"diag.pulse", "diag.threads", "diag.emergency", "ctl.list", "ctl.run", "ctl.log", "ctl.mode"})
+
+
+def _off_ui(app: Any, action: str, args: dict[str, Any]) -> dict[str, Any]:
+    from hive_planner.launcher import ui_ctl, ui_diag
+
+    try:
+        if action == "diag.pulse":
+            return ui_diag.pulse(app, float(args.get("timeout") or 3.0))
+        if action == "diag.threads":
+            return {"ok": True, "threads": ui_diag.thread_dump(int(args.get("depth") or 8))}
+        if action == "diag.emergency":
+            return ui_diag.emergency(app, args)
+        return ui_ctl.run_action(app, action, args)
+    except Exception as exc:  # noqa: BLE001
+        from hive_planner.launcher.inspect_ring import redact_text
+
+        return {"ok": False, "error": redact_text(f"{type(exc).__name__}: {exc}")}
 
 
 def dispatch_app_action(app: Any, action: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -631,6 +681,9 @@ def dispatch_app_action(app: Any, action: str, arguments: dict[str, Any] | None 
     args = dict(arguments or {})
     if action not in ACTIONS:
         return {"ok": False, "error": "agent_action_unknown", "action": action}
+
+    if action in OFF_UI_ACTIONS:  # these never wait for the window, so a hung window cannot hide them
+        return _off_ui(app, action, args)
 
     if action in UNRECORDED_ACTIONS:
 
@@ -850,6 +903,10 @@ def _dispatch_on_ui(app: Any, action: str, args: dict[str, Any]) -> dict[str, An
         ok = bool(getattr(stopped, "ok", False))
         code = str(getattr(stopped, "code", "") or "")
         return {"ok": ok, "error": None if ok else code or "bridge_stop_failed", "code": code}
+    if action.startswith("ui."):
+        from hive_planner.launcher import ui_probe
+
+        return ui_probe.run(app, action, args)
     if action == "launcher.home":
         action_id = str(args.get("action_id") or "").strip()
         lookup = getattr(app, "_home_action_command", None)

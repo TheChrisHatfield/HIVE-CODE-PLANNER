@@ -40,7 +40,7 @@ Each feature works on its own. Most are available both as a button in the deskto
 | [MCP server](#mcp-server) | Let an agent call Hive Planner as a tool | `mcp-serve` |
 | [Voice Bot](#voice-bot-experimental) | Talk to your coding agent (experimental) | `voice-bot` |
 | [Shared graph memory](#shared-graph-memory) | Share linked notes between projects | `graph` |
-| [Browser extension](#browser-extension) | Save a shared ChatGPT conversation as Markdown | `browser-ext` |
+| [Browser extension](#browser-extension) | Send a web chat (ChatGPT, Claude, Gemini, others) into the project context library | `browser-ext`, `chat-capture` |
 
 ### Source documents
 
@@ -82,6 +82,18 @@ py -3.11 -m hive_planner bug-hunt --iterations 20
 
 In your IDE chat, say **bug hunt** to start and **stop the bug hunt** to stop.
 
+It installs for Cursor by default. Add `--host` for other tools, once per tool, or `--host all`:
+
+| `--host` | For | Note |
+|----------|-----|------|
+| `cursor` | Cursor | |
+| `claude` | Claude Code | Restart chats that were already open |
+| `codex` | Codex | Project must be trusted |
+| `copilot` | GitHub Copilot | May stop after 8 passes; say **bug hunt** to start again (counts start over) |
+| `manual` | Any other agent | Tell it to follow `.hive/bug-hunt/MANUAL.md` |
+
+A later install or update keeps the tools you chose. So far only Cursor has been tried in a real editor.
+
 ### Agnostic loop
 
 For work that has no task list yet. It picks one kind of work (such as inspect, fill or extend), does one slice, pauses for your review, and uses your hit or miss feedback to choose the next one. You can replace the kinds of work by editing `.hive/agnostic-loop/catalog.json`.
@@ -98,7 +110,7 @@ IDE chat windows traditionally operate as isolated agents that cannot see or mes
 - **Across repositories:** each repository has its own hub, and two hubs can be linked so their agents can reach each other, with a switch you turn on.
 
 ```powershell
-py -3.11 -m hive_planner.pager install-hooks   # once per project
+py -3.11 -m hive_planner.pager install-hooks   # once per project (Home > Update also does this)
 py -3.11 -m hive_planner.pager join reviewer   # run by the agent that wants to be reachable
 py -3.11 -m hive_planner.pager roster          # who is reachable
 ```
@@ -128,7 +140,7 @@ Stores notes as linked items (concepts, specs, heuristics) instead of flat text.
 
 ### Browser extension
 
-A bundled Chromium extension that saves a shared ChatGPT conversation as Markdown, ready to load as a source document. Run `py -3.11 -m hive_planner browser-ext --help`, or use **Install browser extension…** in the desktop app.
+A bundled Chromium extension (Hive Chat Capture) that sends the chat open in your browser, from ChatGPT, Claude, Gemini or almost any other chat site, into the active project's context library. Use **Install browser extension…** in the desktop app: it copies the extension, pairs it with your Hive, and starts your browser; you type its extensions address, turn on Developer mode and Load unpacked once (browsers allow no silent install). While Hive is open, the extension's **Send to Hive** button saves the chat under `context-library/sources/chats/` and ingests it; with Hive closed it downloads a Markdown file instead. Terminal: `py -3.11 -m hive_planner browser-ext --help`, or `chat-capture serve` to receive captures without the desktop app. Captures go only to `127.0.0.1` on your computer.
 
 ## Using the desktop app
 

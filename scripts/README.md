@@ -132,22 +132,25 @@ To restore the defaults, click **Reset groups**.
 
 ## Controls
 
-A loop is a task that the agent repeats until it is done.
+A loop is a task that the agent repeats until it is done. Controls has one block for each loop, with its own drop-downs and its own **Run**.
 
-| Loop | Use it to |
-|------|-----------|
-| **Bug hunt** | Find and fix bugs, one at a time. |
-| **CodeSpec** | Build the tasks in a finished spec. |
-| **Agnostic loop** | Let Hive choose the next small task. |
+| Loop | Use it to | You also pick |
+|------|-----------|---------------|
+| **Agnostic loop** | Repeat the steps you choose. | Steps, **Where**, **Times**. |
+| **Code Spec** | Build the tasks in a finished spec. | **Feature** and **Team**. |
+| **Bug hunt** | Find and fix bugs, one at a time. | How many fixes before it stops. |
 
 ### Run a loop
 
-1. Select the **Loop**.
-2. Select the **Command**. The first time, select **Enable**.
-3. Click **Run**.
-4. To start work in the IDE, select your chat under **Chat**, then click **Execute**.
+1. At the top, under **Loops**, pick the chat under **Send loops to**. When the project has only one chat it could mean (or no chat and one editor window), it is picked for you; **Refresh chats** checks afresh.
+2. In a block, set its drop-downs. The sentence under them says what will run.
+3. Click that block's **Run**.
 
-Click **+** to add a loop, or **−** to remove one.
+**+ Add loop** adds another block and **✕** removes one. **▾** folds a block, leaving its **Run** on show. Blocks are not kept after the window closes.
+
+If a block says **Set up**, click it, or use **Home → Update**.
+
+**Save…** keeps a block's settings under a name. Pick the name under **Saved** to load them again. **Delete** removes it.
 
 ---
 
@@ -156,10 +159,10 @@ Click **+** to add a loop, or **−** to remove one.
 Builds code from a finished spec. Requires a spec, a plan and a task list.
 
 1. On **Home**, click **CodeSpec**.
-2. Run **Enable** with **1-pack** (one agent) or **4-pack** (separate coding, testing and review).
-3. Run **Start**.
-4. When the code is written, run **Check** to build and test it.
-5. If it passes, run **Accept**, then **Commit** to save the work to Git.
+2. Pick the **Feature**, then the **Team**: **One agent** or **Four roles** (separate coding, testing and review).
+3. Pick a chat under **Send loops to** and click the block's **Run**.
+4. When the code is written, the button next to Run names the next step: **Write instructions**, **Run checks** or **Commit**.
+5. **Commit** saves the work to Git, and asks first.
 
 Chat command: **code spec** or **implementation loop**.
 
@@ -167,11 +170,12 @@ Chat command: **code spec** or **implementation loop**.
 
 ## Agnostic loop
 
-Hive picks a small task, the agent does it, then waits for your review. This is not a bug hunt, and it does not build from a spec.
+The agent does your steps one after another, for the number of rounds you chose. Hive does not check the results; it only shows which step was reported done. It is not a bug hunt, and it does not build from a spec.
 
-1. On **Controls**, select **Agnostic loop** and run **Enable**.
-2. Run **Begin**.
-3. Rate the result with **Observe hit** (useful) or **Observe miss** (not useful). Hive uses the rating to choose later tasks.
+1. On **Controls**, use an **Agnostic loop** block.
+2. Add each step from **+ Add step**; **▲** and **▼** change the order and **✕** takes one out. **My own step…** in that list writes a new one. Pick **Where** and **Times**.
+3. Pick a chat under **Send loops to** and click the block's **Run**.
+4. **Stop after this step** finishes the current step and starts no other. **Continue** picks up where it stopped; **Start over** begins again.
 
 Chat command: **agnostic loop**.
 
@@ -181,7 +185,7 @@ Chat command: **agnostic loop**.
 
 The pager lets agent chats send messages to each other. It is on the **Controls** tab.
 
-1. Under **Open chat**, select a chat.
+1. Under **Agents → Add an agent**, select a chat under **Open chat**.
 2. Enter a name (optional), then click **Join pager**.
 3. Repeat for each chat.
 4. Click **Messages…** to read or send messages.
@@ -190,15 +194,23 @@ The pager lets agent chats send messages to each other. It is on the **Controls*
 
 Cursor, VS Code, Windsurf, JetBrains, Zed and other agents can use the pager too:
 
-1. In **Name it**, type a name, for example `cursor-builder`.
+1. Under **Add an agent**, in **Name**, type a name, for example `cursor-builder`.
 2. Click **Add other IDE agent**.
 3. Paste the copied instructions into that agent's chat.
 
 They send and receive messages, and join clusters and linked projects, like any member. One difference: a message wakes an idle Claude Code chat, but not these. They read messages when they check, so ask them to check if it is urgent.
 
+### Chats with no window open
+
+A Claude Code chat still counts after you close its window, if you switch it on: **Settings → Pager → Closed chats → Wake them to answer messages**, then **Save pager settings**. A message to that chat runs it in the background; it answers and stops. It uses tokens with nobody watching, and can do only what your project's Claude Code permissions allow, plus read, reply and acknowledge messages. If a run fails, the card says **the last wake failed**: reopen the chat to read the message.
+
+Pages that wake agents are capped per project per day (UTC); past the cap they wait until the next day. Set the cap under **Settings → Pager → Daily wake limit**: type a number, or tick **Unlimited**, then **Save pager settings**. **Save for all projects** writes it into every linked project. In `hive-pager.toml` it is `daily_wake_budget` under `[timing]`; `0` means unlimited.
+
 To remove one, pick it under **Open chat**, then click **Leave pager**.
 
 To message several chats at once, add them to a cluster. To connect another project, go to **Settings → Pager**.
+
+To keep an orchestrator working, use **Orchestrator ping** on the same card. Pick the orchestrator (a cluster is pinged through its gateway) and how often, from every 2 minutes to every 24 hours, then click **Start ping**. It first tells that chat what the ping means, then pages it a single dot on each interval, so it wakes and runs its next pass. Nothing decides what is sent. Each ping wakes the chat and uses its tokens, and counts against the pager's daily wake limit (200 by default), so 15 minutes or longer is kind to it. **Stop ping**, or closing the app, stops it and withdraws the waiting ping. It does not start by itself when the app opens.
 
 ---
 

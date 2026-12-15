@@ -17,10 +17,10 @@ from pathlib import Path
 from hive_planner import pager, pager_listen, pager_onboard
 from hive_planner.launcher import ide_targets
 from hive_planner.launcher.cursor_chat_delivery import (
-    PHRASE_COMMANDS,
     _busy_reason,
     _command_missing,
     _loop_in_progress,
+    command_rel,
 )
 
 TASK_PREFIX = "controls-execute:"
@@ -30,11 +30,12 @@ SLOT_PREFIX = "pager:"  # a Chat list entry for an agent known only by its pager
 WAKE_HINT = "Type anything in that chat to wake it. If nothing happens, close the chat and open it again."
 
 
-def page_body(phrase: str, repo: Path) -> str:
+def page_body(phrase: str, repo: Path, note: str = "", file: str = "") -> str:
     # the whole path: a chat opened in a subfolder is listed too, and a relative path would miss the file
     return (f"{phrase}\n\n"
-            "Sent with the Execute button in HIVE Planner Controls. Start it now: read "
-            f"{(repo.resolve() / PHRASE_COMMANDS[phrase]).as_posix()} and run one pass.")
+            "Sent with the Run button in HIVE Planner Controls. Start it now: read "
+            f"{(repo.resolve() / (file or command_rel(repo, phrase))).as_posix()} and follow it until it says the run is over."
+            + (f"\n{note}" if note else ""))
 
 
 def other_agents(repo: Path, sessions_dir: Path | None = None) -> dict[str, str]:
@@ -60,13 +61,18 @@ class ClaudeChatTarget:
     "pager:<slot>", or an "ide:" target. `clipboard` is text the button should copy afterwards.
 
     `anyway` sends even though the loop is marked as running: the person said so, because a chat that was
-    closed mid-run leaves that mark behind. `loop_running` tells the button that this is why it stopped."""
+    closed mid-run leaves that mark behind. `loop_running` tells the button that this is why it stopped.
+    `note` is added to the page: what the panel already prepared, so the chat does not do it again. An editor's
+    command is one line, so it gets `line`, the short plain form."""
 
     def __init__(self, sessions_dir: Path | None = None, anyway: bool = False,
-                 opener: ide_targets.Opener | None = None) -> None:
+                 opener: ide_targets.Opener | None = None, note: str = "", line: str = "", file: str = "") -> None:
         self.sessions_dir = sessions_dir
         self.anyway = anyway
         self.opener = opener
+        self.note = note
+        self.line = line
+        self.file = file  # read instead of the loop's command file
         self.reason = ""
         self.loop_running = False
         self.clipboard = ""
@@ -79,15 +85,20 @@ class ClaudeChatTarget:
         session = (name or "").strip()
         if not session:
             return self._say("not_found", "Pick a chat in the Chat list first.")
-        if _command_missing(repo, phrase):
+        missing = not (repo / self.file).is_file() if self.file else _command_missing(repo, phrase, by_path=True)
+        if missing:
             return self._say("refused", f"The {phrase} loop is not installed on this project. "
-                                        "Pick Enable and press Run.")
+                                        "Open Controls and press Set up.")
         if not self.anyway and _loop_in_progress(repo, phrase):
             self.loop_running = True
             return self._say("already_generating", _busy_reason(repo, phrase))
+        if self.file:  # a failed send is pasted by hand: the bare phrase would lose this run's settings
+            self.clipboard = ide_targets.command_text(phrase, self.file)
         try:
             if session.startswith(ide_targets.PREFIX):
-                self.clipboard = ide_targets.command_text(phrase, PHRASE_COMMANDS[phrase])
+                self.clipboard = ide_targets.command_text(phrase, self.file or command_rel(repo, phrase))
+                if self.line:
+                    self.clipboard += f". {self.line}"
                 return self._say(*ide_targets.send(session, repo, self.clipboard, self.opener))
             with _SEND_LOCK:
                 if session.startswith(SLOT_PREFIX):
@@ -127,10 +138,9 @@ class ClaudeChatTarget:
         return self._say("queued", f"{slot} has it in its pager inbox. It runs when that agent next checks its "
                                    "pages; ask it to check if nothing happens.")
 
-    @staticmethod
-    def _page(repo: Path, slot: str, phrase: str) -> str:
+    def _page(self, repo: Path, slot: str, phrase: str) -> str:
         """Store the command as the person's page. Returns its status: "queued" when the wake limit held it."""
-        return pager.page(repo, slot, pager.OPERATOR_SLOT, page_body(phrase, repo), trust="human",
+        return pager.page(repo, slot, pager.OPERATOR_SLOT, page_body(phrase, repo, self.note, self.file), trust="human",
                           operator_confirm=True, task=TASK_PREFIX + phrase)["status"]
 
     @staticmethod

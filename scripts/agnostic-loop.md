@@ -17,6 +17,8 @@ py -3.11 scripts/agnostic_loop.py observe --reward fill --hit
 py -3.11 scripts/agnostic_loop.py status
 ```
 
+If `.hive/agnostic-loop/state.json` has a `sequence`, do not run `rewards`, `choose`, or `arm`: only `begin`, the step, and `review`.
+
 Same gates: `py -3.11 -m hive_planner agnostic-loop ...`
 
 One tick opens one hook, then pauses (~10 seconds). Exit 2 means the cycle cap is reached.

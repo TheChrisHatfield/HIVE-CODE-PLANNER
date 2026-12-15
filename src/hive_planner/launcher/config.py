@@ -150,6 +150,8 @@ class LauncherConfig:
     voice_panel_width: int = 0
     # Keep the mouse focus where it is when a touch screen is tapped (launcher-shell-style R18). Off by default.
     touch_keep_focus: bool = False
+    # Project folders whose pager has its own block in Controls, besides the active project's (pager_system R123).
+    pager_folders: list[str] = field(default_factory=list)
 
     def normalized_hive_root(self) -> Path:
         from hive_planner.runtime_paths import is_portable_runtime, portable_app_root
@@ -272,6 +274,29 @@ def _read_voice_width(value: object) -> int:
     return value if 0 < value <= 2000 else 0
 
 
+PAGER_FOLDERS_MAX = 12
+
+
+def _read_pager_folders(raw: object) -> list[str]:
+    """The saved pager block folders: strings only, each once, in the saved order. A damaged entry is dropped,
+    because it must not stop the app from starting."""
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    folders: list[str] = []
+    for item in raw:
+        if not (isinstance(item, str) and item.strip()):
+            continue
+        try:
+            folder = normalize_project_path(item)
+        except (OSError, ValueError):
+            continue
+        if folder and folder not in folders:
+            folders.append(folder)
+    return folders[:PAGER_FOLDERS_MAX]
+
+
 def config_path() -> Path:
     return default_config_dir() / "config.json"
 
@@ -371,6 +396,7 @@ def load_config() -> LauncherConfig:
         touch_mode=_read_config_bool(data.get("touch_mode"), default=None),
         voice_panel_width=_read_voice_width(data.get("voice_panel_width")),
         touch_keep_focus=_read_config_bool(data.get("touch_keep_focus"), default=False),
+        pager_folders=_read_pager_folders(data.get("pager_folders")),
     )
     changed = prune_stale_projects(cfg)
     if _sync_portable_config_fields(cfg):

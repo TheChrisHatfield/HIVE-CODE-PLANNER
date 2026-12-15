@@ -12,15 +12,71 @@ Authoritative stage tables: [`docs/delta/STAGE_ROADMAP.md`](docs/delta/STAGE_ROA
 
 ## [Unreleased]
 
+- `Add missing files` and `Deploy agent handoff` no longer fail with `Unified handoff incomplete` when `AGENTS.md` lists a feature that has no files yet: they now create its empty spec, plan, tasks and delta brief.
+- `Add feature` and `Set active` create those files straight away.
+- Opening a project in the launcher creates any Hive handoff files it is missing, without replacing anything, and lists them in the log.
+- The memory-check popup now says `AGENTS.md` has not been updated and to run `/continual-learning`; it used to say an update was running.
+- Continual-learning overlay rev 4: repos holding an older hook (some with no popup) are reported stale and replaced on deploy or Update.
+- The memory popup no longer turns into a dialog that stays open when `TCL_LIBRARY` points at a moved packaged app.
+- A source checkout deploys its own continual-learning templates, not an older copy bundled in the packaged app.
+- Links from the installed continual-learning plugin to the contract docs resolve again.
+- Pager preset cartridges: load a Markdown file of how agents work together, send it, or eject it to another repo (R139).
+- Pager: local models and other agent programs can be woken (`hive_planner.pager_local`, R138).
+- Pager daemon no longer closes a woken agent while it is still working.
+- Pager instructions now reach Zed agents, as the skill `.agents/skills/hive-pager/SKILL.md` (R124).
+- Pager: `Auto organization` seats a team from counts and a role document, then opens and joins one chat per agent by keyboard (R140). Agents get personal names beside their roles and keep waiting for pages until dismissed. Every repo now has the agentic cluster playbook as a built-in preset cartridge (R139).
+- Pager: while `Auto organization` types, your keyboard and mouse are locked (Esc unlocks and stops), and a window says `Please wait`, `almost complete`, then `Complete` or `Stopped` (R143).
+- Pager: `Auto organization` chats are named `<role>_<name>` (`orchestrator_ada`), a blank team name is the repo's, and where the editor has chat groups (Claude Code, by mouse) the `Complete` window says how to make one (R144).
+- Pager: `Orchestrator ping` (Controls) pages the orchestrator, or a cluster's gateway, a single dot on a timer from 2 minutes to 24 hours, so it wakes and runs its next pass (R142, R146). Also `scripts/pager_pulse.py`.
+- Pager: Settings has an opt-in `Full control` for chats woken while closed: they edit files and run commands without asking. Off by default, kept on your computer, not in the repo (R145).
+- Pager: a local model answers a page as it would a chat message; two local agents no longer answer each other until the hop limit.
+- Pager: an `--agent` wake command is run again while pages are still unread, instead of 3 minutes a page.
+- Pager Messages takes dictation: a microphone beside Send, written out on this computer (R133).
+- Cluster hexagons show each member's initials, on the card and in Messages (R134).
+- The Send button is drawn smooth (R135).
+- Pager health check no longer reports the daily cleanup as lost messages.
+- Pager: a chat that left, moved or was removed is no longer woken for its old slot.
+- Pager: empty or remove a slot (Controls card, Messages, `slot free|remove`).
+- Pager Messages: clear one chat or all of them.
+- Pager: the hop limit no longer refuses answers to the person.
+- Pager: a chat can send only under its own name.
+- Pager: a chat that once joined by agent id can join under a name again.
+- Pager: picked agents and clusters are highlighted; Leave pager asks first.
+- Pager Messages: minimize, maximize and close buttons.
+- Pager Messages: one tap on a member's name opens the private chat; the window no longer flickers as it opens.
+- Pager Messages: dictation shows that it is listening and writing, and the text arrives sooner.
+- Pager: a message to an agent that cannot be woken now says so; a chat is also woken after a turn that ended in an API error.
+- Controls: the pager card is titled Pager — Clusters and Nests and grouped into Agents, Clusters and Nests. Free slot is now Disconnect chat, Remove slot is now Remove agent.
+- Controls: the chat picker sits under Loops and reads Send loops to.
+- Pager: a chat whose window is closed can be woken to answer (Settings, Closed chats; off by default).
+- Home: Pager & clusters now reaches the pager on the first press, not only the second.
+
 ### Fixed
 
+- **Update repairs old starter files that fail the health check.** Projects set up earlier could not pass `handoff-artifacts` and `spec-drift`, because Update left their `example-feature` files as they were. Update now adds what is missing (spec sections, the tasks wiring-audit checklist, navigation links) to files that are still the original placeholder, keeps a backup, and leaves rewritten files alone (unified-handoff-v2 R9).
+- **Code Spec works on one feature's files, whatever else is uncommitted.** A feature whose plan has a File targets table is locked to those files. Uncommitted files elsewhere in the project no longer stop it or make it run checks first, and each commit takes only the feature's own files, including ones edited before the loop began, which used to be left out of the commit. Changed files the table does not name are left uncommitted and listed in the result. A File targets row can now be a pattern such as `tests/test_name*.py`. A feature with no table behaves as before (implementation-loop R14).
+- **Update refreshes Code Spec in a project that lost its progress file.** A project with the Code Spec command but no `state.json` (a fresh clone that keeps `.hive` out of git) was skipped; it now gets the current instructions and keeps its team size. The copies of the Code Spec rule and command that other IDEs read are now brought up to date even when Update stops on an unrelated problem, and a read-only file no longer leaves a stray `.tmp` file that Update listed as updated.
 - **Cluster commands no longer crash on a hand-written cluster.** A cluster written in `hive-pager.toml` as a dotted key or an inline table, without its own `[clusters.<name>]` section, made `cluster add`, `set`, `join` and the rest end in a Python error. They now refuse, say how to write the section, and change nothing. `cluster delete` and `nest unlink` no longer say they removed such an entry when it was still in the file.
 - **Two rare pager crashes found by a stress test.** When two programs wrote the same pager file at the same moment (for example Update running twice, or Update while a chat joined), the second could stop with a "file not found" error; the files themselves were always correct. And a pager command that read a mailbox at the instant the automatic cleanup was compacting it could stop with a "permission denied" error on Windows. Both now wait and carry on.
 - **A project's pager hooks no longer reach into the Hive checkout.** After Update, a project that no chat has joined yet has no `hive-pager.toml`, and its hooks used the pager of the folder the hook scripts sit in. With self-join set to automatic there, new chats in other projects joined the wrong pager. The hooks now stay in the chat's own project.
+- **A message from Controls runs the whole loop.** It no longer says "run one pass": a step list runs to its last step, and Code Spec goes from task to task in a chat that has no continuation hook. The loop instructions no longer promise a hook a project may not have, or leave out that a one-agent run needs no `accept`.
+- **Code Spec says where it stands.** A blocked run shows why it stopped; a finished feature sends nothing and says so; a refused start lists its reasons one per line; the override question is in plain words.
+- **Controls answers stay in view, and cards keep the window's width.** A window resized just before a tab was opened could leave the page wider than the window.
+- **The PersonaPlex voice now answers from the knowledge look-up.** Two parts. The look-up never started on a live call, because the model's text holds only its own words; a speech-to-text worker now supplies yours, as the Moshi-RAG voice has it, and runs only while there is sound on the mic. And the model ignored the text it was given and often stopped mid-answer, because reading it is a skill learned in the Moshi-RAG model's weights; `scripts/personaplex_rag_merge.py` adds that learned change to the PersonaPlex weights, with no training. On scripted live calls 21 of 24 answers stated the looked-up fact, none stopped, and the voice kept its pitch. Use it by pointing `personaplex_weights` in `.hive/voice-bot/config.json` at the merged file. Numbers are still read loosely, and a wrong look-up text is followed too (PersonaPlex_migrate PP24, PP25, G289, G290).
+- **Voice bot speech no longer chops on a short mic noise.** The model is cut off only after 0.25 s of loud mic audio, and the speaker rebuilds a 0.24 s reserve after it runs dry (Voice_Bot R54).
+- **The voice bot no longer cuts or dips its own voice on an open speaker.** Set **Settings > HIVE Voice Bot > Interrupting** to Off when you listen through a speaker (Voice_Bot R57).
+- **The start of the voice bot's answer is no longer cut off.** Your own turn was treated as an interruption, so an answer that came within 0.6 s lost its first part (Voice_Bot R56).
+- **The voice bot is easier to interrupt without losing words.** The model's volume dips at the first loud sound and it stops only if you keep talking. **Settings > HIVE Voice Bot > Interrupting** sets Low, Normal or High (Voice_Bot R55).
 
 ### Added
 
+- **Bug hunt runs beyond Cursor.** `bug-hunt --host claude|codex|copilot|manual|all` (MCP: `hosts`) installs it for Claude Code, Codex, GitHub Copilot, or any agent without a stop hook. One chat owns a running hunt, so another chat's reply or abort no longer takes it over. Editors other than Cursor have not yet run an installed hunt.
+- **Controls is one block per loop.** **Agnostic loop**, **Code Spec** and **Bug hunt** each have their own block with drop-downs and their own **Run**; **+ Add loop** adds another, blocks fold, and one **Send to chat** list serves them all. In an Agnostic loop block, steps are added from a list and reordered with arrows, and run as a sequence with **Stop** and **Continue** (`agnostic-loop arm --steps … --rounds …`, `stop`, `resume`). A block's settings can be saved under a name. The command lists and **Install CodeSpec** are gone; **Home > Update** adds the loops a project never had.
+- **Bug hunt carries on outside Cursor.** A hunt sent from Controls to a Claude Code chat, or any target other than Cursor, uses the hunt's manual mode, so it no longer stops after one pass. Controls also shows a hunt as running while a pass is being worked, and asks before sending a second one.
+- **Controls Run no longer sits greyed out without a reason.** With no chat picked it can be pressed, and says to pick one. When the project has exactly one open chat, or one IDE window and no chat, it is picked for you.
 - **Pager hooks from the built app.** A built app that sits inside a source checkout uses that checkout's hook scripts, so it no longer warns that they are missing.
+- **Controls sees every IDE.** The Chat list now covers every IDE Hive knows, not only VS Code, Cursor and Zed on PATH: a window already open on the project comes first and is brought forward to paste into, installed editors that can open a new chat follow, then the other installed IDEs. **Install CodeSpec** takes the project from the front-most window of any IDE, not only Cursor, and asks first when it cannot match that window to a project.
+- **Pager blocks in Controls.** The Controls pager card folds with a ▾/▸ button, like the loop blocks. **+** in its header adds the pager of another project folder you pick, so several projects' pagers sit side by side. An added block starts folded, shows its folder's name, opens its own Messages window, and comes back at the next start; **✕** removes it from the page and leaves the project's pager alone.
 
 ### Changed
 

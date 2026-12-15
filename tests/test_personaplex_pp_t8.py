@@ -286,7 +286,7 @@ def test_pp_t8_preflight_ensures_encoder_when_http_up_but_pythonpath_stale(monke
     monkeypatch.setattr(vms, "ENCODER", FakeEnc())
     monkeypatch.setattr(vm, "ENCODER", vms.ENCODER)
     monkeypatch.setattr(vm, "reference_encoder_reachable", lambda env: True)
-    def _ensure(cfg, env):
+    def _ensure(cfg, env, abort=None):
         calls["n"] += 1
         return "encoder_server_exited"
 

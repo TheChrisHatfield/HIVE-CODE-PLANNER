@@ -20,11 +20,47 @@ import json
 import re
 from pathlib import Path
 
-from . import pager
+from . import pager, pager_sessions
 
 ME = pager.OPERATOR_SLOT
 MESSAGE_KINDS = ("page", "reply", "ping")
 ALERT_KINDS = ("escalation", "close")
+
+
+# --- cleared chats (R127) -----------------------------------------------------------------------------
+
+
+def _cleared_file(root: Path) -> Path:
+    return pager.store_paths(root)["store"] / "messages-cleared.json"
+
+
+def cleared(root: Path) -> dict[str, str]:
+    """Conversation key -> the time of the newest message the person cleared there."""
+    try:
+        data = json.loads(_cleared_file(root).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, str)} if isinstance(data, dict) else {}
+
+
+def clear(root: Path, key: str | None = None) -> dict:
+    """Clear one chat (or, with no key, every chat) from Messages. Mailboxes keep everything; pages to the
+    person in what was cleared are marked handled."""
+    shared = key if key is None or not key.startswith("nest:") else "nest:" + key[5:].partition(":")[0]
+    with pager._slot_lock(root, "_chat"):
+        rows = [m for m in all_messages(root) if shared is None or m["conv"] == shared]
+        marks = cleared(root)
+        for m in rows:
+            marks[m["conv"]] = max(marks.get(m["conv"], ""), m["ts"] or "")
+        pager._write_small(_cleared_file(root), json.dumps(marks))
+    handled = 0
+    for m in rows:
+        for r in m["recipients"]:
+            if r["slot"] == ME and not m["to_nest"] and pager._transition_if(
+                    root, ME, r["id"], _SETTLE_FROM | {"escalated"}, "acked", ack_by=None):
+                handled += 1
+    pager._log(root, "messages_cleared", conv=shared or "all", messages=len(rows))
+    return {"cleared": len(rows), "handled": handled}
 
 
 # --- reading ----------------------------------------------------------------------------------------------
@@ -85,7 +121,8 @@ def _mailboxes(root: Path) -> list[str]:
 
 def signature(root: Path) -> tuple:
     """Changes whenever a mailbox, a read cursor or the config changes, here or in a linked Nest's store (what
-    this repo sent there, and its receipts, are read from that store). The window redraws only then."""
+    this repo sent there, and its receipts, are read from that store), and when a chat stops or starts being
+    awake. The window redraws only then."""
     peers = []
     try:
         config = pager.load_config(root)
@@ -93,7 +130,20 @@ def signature(root: Path) -> tuple:
         config = None
     for _, peer_root in _nest_peers(config) if config else []:
         peers.append(_store_marks(peer_root))
-    return _store_marks(root), tuple(peers)
+    try:
+        hidden = _cleared_file(root).stat().st_mtime_ns
+    except OSError:
+        hidden = 0
+    stores = [(root, config)] if config else []
+    for _, peer_root in _nest_peers(config) if config else []:
+        try:
+            stores.append((peer_root, pager.load_config(peer_root)))
+        except (pager.PagerError, OSError):
+            continue
+    rows = pager_sessions.session_rows()
+    asleep = tuple((str(store), slot, why) for store, its in stores for slot in sorted(its["slots"])
+                   if (why := pager_sessions.not_awake(store, its, slot, rows)))
+    return _store_marks(root), tuple(peers), hidden, asleep
 
 
 def _nest_peers(config: dict) -> list[tuple[str, Path]]:
@@ -252,7 +302,8 @@ def all_messages(root: Path, config: dict | None = None) -> list[dict]:
     # this repo's clusters is answered in that cluster's chat, not split off into the Nest's chat.
     where = {m["thread"]: m["conv"] for m in local if m["from_nest"]}
     sent = [{**m, "conv": where.get(m["thread"], m["conv"])} for m in _sent_to_nests(root, config)]
-    out = local + sent
+    marks = cleared(root)
+    out = [m for m in local + sent if (m["ts"] or "") > marks.get(m["conv"], "")]
     out.sort(key=lambda m: (m["ts"] or "", m["id"]))
     return out
 
@@ -396,7 +447,30 @@ def conversation(root: Path, key: str, msgs: list[dict] | None = None) -> dict:
     mine = [m for m in rows if m["mine"]]
     for m in rows:
         m["show_receipt"] = bool(mine) and m is mine[-1]
+        if m["show_receipt"] and m["receipt"] == "Delivered":  # in a mailbox, but is anyone there to hear it?
+            m["receipt"] = _not_awake(root, config, m) or m["receipt"]
     return {"key": key, **describe(config, key), "messages": rows}
+
+
+def _not_awake(root: Path, config: dict, m: dict) -> str | None:
+    """The receipt line when an unread recipient's chat cannot be woken: who, and what to do about it."""
+    if m["to_nest"]:  # the recipients live in the other repo's store
+        try:
+            root = Path(config["nests"][m["to_nest"]]["root"])
+            config = pager.load_config(root)
+        except (KeyError, pager.PagerError, OSError):
+            return None
+    asleep = {r["slot"]: why for r in m["recipients"]
+              if not r["read"] and (why := pager_sessions.not_awake(root, config, r["slot"]))}
+    if not asleep:
+        return None
+    if len(m["recipients"]) == 1:
+        if "closed" in asleep.values():
+            return "Not awake: reopen that agent's chat and type anything"
+        return "Not awake: type anything in that agent's chat"
+    names = [_name(config, slot) for slot in asleep]
+    shown = ", ".join(names[:2]) + (f" and {len(names) - 2} more" if len(names) > 2 else "")
+    return f"Not awake: {shown}. Open each chat and type anything"
 
 
 def _is_nest_address(root: Path, target: str) -> bool:
@@ -408,17 +482,6 @@ def _is_nest_address(root: Path, target: str) -> bool:
 def dm_key(slot: str) -> str:
     """The key of your (the operator's) private chat with one agent (R113)."""
     return "dm:" + "|".join(sorted({ME, slot}))
-
-
-def only_member(chat: dict, member: str) -> dict:
-    """A cluster chat narrowed to one member (R113): what that member said, and what you sent to the cluster.
-    Nothing is changed in the pager; the receipt moves to your newest message still in view."""
-    # A page from another Nest names that Nest's slot, which may share a local member's name: not this member.
-    rows = [dict(m) for m in chat["messages"] if (m["from"] == member and not m["from_nest"]) or m["mine"]]
-    mine = [m for m in rows if m["mine"]]
-    for m in rows:
-        m["show_receipt"] = bool(mine) and m is mine[-1]
-    return {**chat, "messages": rows, "member": member}
 
 
 # --- sending ----------------------------------------------------------------------------------------------

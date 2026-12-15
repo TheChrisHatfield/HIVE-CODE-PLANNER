@@ -49,7 +49,7 @@ HOME_ACTIONS: dict[str, dict[str, Any]] = {
     "install_browser_ext": {
         "label": "Install browser extension…",
         "primary": False,
-        "tooltip": "Pick your browser (Chrome, Edge, Brave, Opera, or Vivaldi). Hive checks which are installed, copies the ChatGPT Share to Markdown extension, opens that browser's extensions page, and opens the folder. In the browser, turn on Developer mode and click Load unpacked.",
+        "tooltip": "Install Hive Chat Capture, which sends a web chat (ChatGPT, Claude, Gemini and others) to this project's context library. Opens a window with the steps for Chrome, Edge, Brave, Opera or Vivaldi.",
     },
     "explore": {
         "label": "Open in Explorer",
@@ -59,12 +59,12 @@ HOME_ACTIONS: dict[str, dict[str, Any]] = {
     "loop_controls": {
         "label": "Loop controls",
         "primary": False,
-        "tooltip": "Open the Controls tab: CodeSpec, bug hunt, and agnostic loop on the active repo. Add more than one loop block.",
+        "tooltip": "Open the Controls tab: one block per loop (Agnostic loop, Code Spec, Bug hunt, Bug hunt light), each with its own settings and Run.",
     },
     "codespec": {
         "label": "CodeSpec",
         "primary": False,
-        "tooltip": "Open Controls on a CodeSpec block. CodeSpec codes a finished spec through Enable, Start, Handoff, Check, Accept, and Commit. Loop controls still opens the same tab.",
+        "tooltip": "Open Controls at the Code Spec block. CodeSpec codes a finished spec, checking each step. Loop controls opens the same tab.",
     },
     "pager": {
         "label": "Pager & clusters",

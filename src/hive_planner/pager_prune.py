@@ -36,9 +36,9 @@ from pathlib import Path
 from . import pager, pager_claims, pager_nests, pager_onboard
 
 LOG_MAX_BYTES = 5 * 1024 * 1024
-_STORE_FILE = re.compile(r"^(listen|wake|watch)-([a-z][a-z0-9_-]{0,31})\.(beat|json|log)$")
+_STORE_FILE = re.compile(r"^(listen|wake|watch|closed-wake)-([a-z][a-z0-9_-]{0,31})\.(beat|json|log|lock)$")
 _PRUNE_LOCK = "_prune"
-_KEEP_STEMS = {"daemon", pager_onboard._CONFIG_LOCK, pager.WAKE_LOCK, pager_nests._NEST_LOCK, _PRUNE_LOCK}
+_KEEP_STEMS = {"daemon", pager_onboard._CONFIG_LOCK, pager.WAKE_LOCK, pager_nests._NEST_LOCK, _PRUNE_LOCK, "_chat"}
 SCOPES = ("safe", "full")
 
 
@@ -129,6 +129,29 @@ def _compact_plan(root: Path, config: dict, cutoff: dt.datetime) -> list[dict]:
     return rows
 
 
+def moved_seqs(root: Path, slot: str) -> set[int]:
+    """The numbers cleanup has taken out of a mailbox, so the health check does not read them as lost. The list
+    beside the mailbox outlives history/ files, which are deleted after history_days; history covers moves made
+    before the list existed."""
+    store = pager.store_paths(root)
+    moved: set[int] = set()
+    try:  # number by number: a line damaged by a power cut must not take the ones written after it with it
+        ledger = (store["slots"] / f"{slot}.moved").read_text(encoding="utf-8", errors="replace")
+        moved.update(int(n) for n in ledger.split() if n.isdecimal())
+    except OSError:
+        pass
+    history = store["store"] / "history"
+    name = re.compile(re.escape(slot) + r"-\d{4}-\d{2}\.jsonl")
+    if history.is_dir():
+        for path in history.iterdir():
+            if name.fullmatch(path.name):
+                try:
+                    moved.update(r["seq"] for r in pager.read_slot(path)[0])
+                except (pager.PagerError, OSError):
+                    pass
+    return moved
+
+
 def _compact(root: Path, slot: str, cutoff: dt.datetime, now: dt.datetime) -> int:
     """Move one mailbox's old closed records to history/, under the slot lock. Returns how many moved."""
     with pager._slot_lock(root, slot):
@@ -146,6 +169,8 @@ def _compact(root: Path, slot: str, cutoff: dt.datetime, now: dt.datetime) -> in
             fh.write(lines)
             fh.flush()
             os.fsync(fh.fileno())
+        with open(path.with_name(f"{slot}.moved"), "a", encoding="utf-8") as fh:
+            fh.write("".join(f"{r['seq']}\n" for r in drop))
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_bytes("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in keep).encode("utf-8"))
         try:

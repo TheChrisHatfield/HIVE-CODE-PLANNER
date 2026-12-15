@@ -26,6 +26,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from hive_planner import voice_gpu_budget
 from hive_planner.voice_audio_devices import input_device_names, resolve_input_device
 from hive_planner.voice_audio_inspect import portaudio_output_underflow, register_audio_io, store_last_speaker
 from hive_planner.voice_bot import (
@@ -103,7 +104,9 @@ PLAY_KEEP_FRAMES = 8  # ~0.64 s start buffer after a real phrase gap
 PLAY_KEEP_SAMPLES = PROBE_FRAME_SAMPLES * PLAY_KEEP_FRAMES  # 24 kHz PCM; play() resamples to mix-rate keep
 PLAY_FLOOR_FRAMES = 2  # ~0.16 s; below this after a drain, stop and rebuild
 PLAY_REFILL_FRAMES = 4  # ~0.32 s rebuild after a floor dip (keep stays 8 after a 0.5 s gap)
+PLAY_REBUILD_FRAMES = 3  # ~0.24 s reserve rebuilt after an underrun (R54b)
 PLAY_RECENT_S = 0.16  # play() this recently: empty callback is an underrun
+PLAY_AUDIBLE_S = 0.3  # R56: model speech played this recently can still be interrupted
 PLAY_IDLE_UNPRIME_S = 0.50  # re-arm keep only after this quiet; Moshi word gaps exceed 0.16 s
 PLAY_BUFFER_MAX_FRAMES = 40  # ~3.2 s at Moshi's 12.5 Hz
 PLAY_BUFFER_MAX_SAMPLES = PROBE_FRAME_SAMPLES * PLAY_BUFFER_MAX_FRAMES
@@ -118,6 +121,19 @@ ECHO_MUTE_S = 0.6  # mic is ignored this long after model audio, so the speaker 
 BARGE_IN_LEVEL = 0.10  # block_level 0..1; 0.15 missed raw RMS ~0.03 (scaled ~0.12) conversational barge-in
 BARGE_IN_HOLD_S = 0.6  # ignore leftover 0x01 play() this long after loud mic; refresh while the user is still talking
 BARGE_IN_TAIL_S = 0.8  # after hold, drop leftover-loud 0x01 at most this long so a silent gap cannot mute the next reply
+
+BARGE_IN_SUSTAIN_S = 0.25  # loud mic audio needed before a barge-in opens (R54a)
+BARGE_IN_GAP_S = 0.1  # a quiet stretch this short does not restart that count
+BARGE_IN_LEFTOVER_S = 0.3  # R56b: loud mic extends an open barge-in only this long after dropped model speech
+# R55b: `interrupt_sensitivity` -> (mic block_level that counts as loud, sustain seconds)
+BARGE_IN_PROFILES = {
+    "off": (float("inf"), BARGE_IN_SUSTAIN_S),  # R57: open speaker; no mic level counts as loud
+    "low": (0.20, 0.35),
+    "normal": (BARGE_IN_LEVEL, BARGE_IN_SUSTAIN_S),
+    "high": (0.06, 0.2),
+}
+DUCK_GAIN = 0.25  # R55a: model volume while the mic is loud but no barge-in has opened yet
+DUCK_RAMP_S = 0.01  # volume changes over this long so it does not click
 
 # Opt-in live trace (2026-11-21). Settings file: <root>/.hive/voice-bot/voice-trace.json, read once
 # when the GUI starts (set_trace_root). Shape: {"enabled": true, "dir": "live-trace"}; "dir" is
@@ -221,6 +237,7 @@ MOSHI_SPOKEN = {
     "encoder_server_exited": "The reference encoder stopped while starting. Type the instruction.",
     "encoder_server_timeout": "The reference encoder did not become ready in time. Type the instruction.",
     "speech_port_busy": "Something else is already on the speech port. Stop it, then Listen. Type the instruction.",
+    "gpu_memory_busy": "A graphics card does not have room for the voice models. Type the instruction.",
     "personaplex_voice_prompt_missing": "The PersonaPlex voice prompt file is missing. Type the instruction.",
     "personaplex_paths_missing": "PersonaPlex weight paths are missing. Type the instruction.",
     "gpu_none": (
@@ -599,7 +616,7 @@ def _q8_preflight(config: Any) -> tuple[str | None, dict[str, str] | None]:
     enc_env = encoder_child_env(env, config)
     want_pp = str(enc_env.get("PYTHONPATH", "") or "").strip()
     if (not reference_encoder_reachable(env)) or hive_owned_env_stale(ENCODER, want_pythonpath=want_pp):
-        started = ensure_loopback_encoder(config, env)
+        started = ensure_loopback_encoder(config, env, abort=_gate_abort())
         if started:
             return started, env
     else:
@@ -640,7 +657,7 @@ def _personaplex_preflight(config: Any) -> tuple[str | None, dict[str, str] | No
         return "moshi_rag_pythonpath_missing", env
     want_pp = str(enc_env.get("PYTHONPATH", "") or "").strip()
     if (not reference_encoder_reachable(env)) or hive_owned_env_stale(ENCODER, want_pythonpath=want_pp):
-        started = ensure_loopback_encoder(config, env)
+        started = ensure_loopback_encoder(config, env, abort=_gate_abort())
         if started:
             return started, env
     else:
@@ -722,6 +739,12 @@ def _listen_gate_body(config: Any, hold: bool, abort: Callable[[], bool] | None)
         return "moshi_unreachable"
 
     if autostart and child == "personaplex":
+        if code == "moshi_unreachable" and not moshi_http_up(config.moshi_url):
+            # R58: a cold load never pushes other work off a card.
+            voice_gpu_budget.LAST_SHORTFALL = voice_gpu_budget.shortfall_before_load(config)
+            if voice_gpu_budget.LAST_SHORTFALL:
+                drop_held_session()
+                return "gpu_memory_busy"
         refused, env = _personaplex_preflight(config)
         if refused:
             if not had_hold:
@@ -987,6 +1010,35 @@ def pcm_to_wav_bytes(pcm: Any, sample_rate: int) -> bytes:
     return buf.getvalue()
 
 
+class BargeInGate:
+    """R54a: tell speech from a short noise. Counts mic samples, not wall clock.
+
+    `feed` is True when this block should open (or, with `held`, keep open) a barge-in.
+    """
+
+    def __init__(self, sample_rate: int, sensitivity: str = "normal") -> None:
+        self._level, sustain = BARGE_IN_PROFILES.get(sensitivity, BARGE_IN_PROFILES["normal"])
+        self._need = int(sample_rate * sustain)
+        self._gap = int(sample_rate * BARGE_IN_GAP_S)
+        self._loud = 0
+        self._quiet = 0
+
+    @property
+    def counting(self) -> bool:
+        """Loud audio has been heard and not yet followed by a long enough quiet."""
+        return self._loud > 0
+
+    def feed(self, level: float, samples: int, *, held: bool) -> bool:
+        if level >= self._level:
+            self._loud += samples
+            self._quiet = 0
+            return held or self._loud >= self._need
+        self._quiet += samples
+        if self._quiet > self._gap:
+            self._loud = 0
+        return False
+
+
 class MoshiConversation:
     """T056: duplex conversation over one open session (mic out, model audio in, model text in).
 
@@ -1009,6 +1061,7 @@ class MoshiConversation:
         frame_samples: int = PROBE_FRAME_SAMPLES,
         tool_broker: Any | None = None,
         on_utterance: Callable[[Any, int], Any] | None = None,
+        sensitivity: str = "normal",
     ) -> None:
         import numpy as np
         import sphn
@@ -1024,6 +1077,9 @@ class MoshiConversation:
         self._sample_rate = sample_rate
         self._mute_until = 0.0  # monotonic time; mic is ignored for segmentation until then
         self._barge_in_until = 0.0  # loud user speech; echo-mute must not win while this is in the future
+        self._barge_gate = BargeInGate(sample_rate, sensitivity)
+        self._leftover_at = float("-inf")  # R56b: when a barge-in last dropped loud model audio
+        self._onset: list[Any] = []  # echo-muted chunks that may turn out to start an interruption
         self._skip_agent_tail = False  # after barge-in, drop leftover agent PCM until quiet or tail timeout
         self._skip_agent_until = 0.0
         self.utterances = 0
@@ -1043,21 +1099,33 @@ class MoshiConversation:
         if time.monotonic() < self._mute_until:
             # Model audio is playing; the mic mostly hears the speaker. Drop any half utterance.
             self._segmenter.reset()
+            if self._barge_gate.counting:
+                self._onset.append(chunk)
+            else:
+                self._onset.clear()
             return
-        for utterance in self._segmenter.push(chunk):
-            self.utterances += 1
-            try:
-                self._on_utterance(utterance, self._sample_rate)
-            except Exception:  # noqa: BLE001 - a failed submit must not drop the live call
-                pass
+        heard = [*self._onset, chunk]
+        self._onset.clear()
+        for part in heard:
+            for utterance in self._segmenter.push(part):
+                self.utterances += 1
+                try:
+                    self._on_utterance(utterance, self._sample_rate)
+                except Exception:  # noqa: BLE001 - a failed submit must not drop the live call
+                    pass
 
     def feed_mic(self, chunk: Any) -> int:
         """Queue mic PCM and send every complete frame. Returns the number of frames sent."""
         np = self._np
         flat = np.asarray(chunk, dtype=np.float32).reshape(-1)
-        if block_level(np, flat) >= BARGE_IN_LEVEL:
+        now = time.monotonic()
+        # R56b: an open barge-in is extended only while the model is still sending speech.
+        held = now < self._barge_in_until and now - self._leftover_at < BARGE_IN_LEFTOVER_S
+        loud = self._barge_gate.feed(block_level(np, flat), int(flat.size), held=held)
+        # R56: with no model audio in the last ECHO_MUTE_S this is the user's own turn. Nothing opens,
+        # so the start of the answer is not dropped.
+        if loud and (held or now < self._mute_until):
             # User talking over the agent: send mic, and do not treat speaker bleed as the user.
-            now = time.monotonic()
             self._barge_in_until = now + BARGE_IN_HOLD_S
             self._skip_agent_until = now + BARGE_IN_HOLD_S + BARGE_IN_TAIL_S
             self._mute_until = 0.0
@@ -1093,6 +1161,8 @@ class MoshiConversation:
             now = time.monotonic()
             if now < self._barge_in_until:
                 self._skip_agent_tail = True
+                if leftover:
+                    self._leftover_at = now
                 return None
             if self._skip_agent_tail:
                 # Hold ended. Drop leftover-loud 0x01 until a quieter frame or the tail timeout.
@@ -1149,6 +1219,7 @@ def run_conversation(
     session: MoshiSession | None = None,
     tool_broker: Any | None = None,
     on_utterance: Callable[[Any, int], Any] | None = None,
+    sensitivity: str = "normal",
 ) -> dict[str, Any]:
     """Run one full-duplex conversation until `stop` is set or the socket drops.
 
@@ -1167,6 +1238,7 @@ def run_conversation(
         frame_samples=frame_samples,
         tool_broker=tool_broker,
         on_utterance=on_utterance,
+        sensitivity=sensitivity,
     )
     state: dict[str, Any] = {"error": "", "speaker_errors": 0}
 
@@ -1278,10 +1350,18 @@ class SoundDeviceIO:
     frames. A live feed (play every ~80 ms) must keep draining: refill-wait mid-utterance is
     a gulp, not a fix. If refill-wait is already latched, new `play()` still drains. A short
     last chunk does not re-prime; a Moshi-sized word gap (under 0.5 s) with queue still above
-    the floor must not.
+    the floor must not. An underrun (the queue ran dry) is different (R54b): the callback waits
+    for three frames before draining again, unless `play()` has been idle 0.5 s.
     """
 
-    def __init__(self, sample_rate: int = PROBE_SAMPLE_RATE, device: str | None = None, *, sounddevice: Any = None):
+    def __init__(
+        self,
+        sample_rate: int = PROBE_SAMPLE_RATE,
+        device: str | None = None,
+        *,
+        sounddevice: Any = None,
+        sensitivity: str = "normal",
+    ):
         self._sr = sample_rate
         self._play_sr = sample_rate
         self._device = device
@@ -1295,8 +1375,16 @@ class SoundDeviceIO:
         self._primed = False
         self._primed_once = False
         self._rebuffer = False
+        self._rebuilding = False  # R54b: waiting for a reserve after an underrun
         self._muted = False
         self._barge_in_until = 0.0
+        self.interrupt_sensitivity = sensitivity  # R55b: talk() hands the same value to the conversation
+        self._barge_gate = BargeInGate(sample_rate, sensitivity)
+        self._ducked = False  # R55a
+        self._gain = 1.0
+        self._voice_queued = 0  # R56: queued samples up to the end of the last chunk with model speech
+        self._voice_out_mono = float("-inf")  # R56: when the callback last played model speech
+        self._leftover_mono = float("-inf")  # R56b: when play() last dropped model speech in a hold
         self._lock = threading.Lock()
         self._mic_blocks = 0  # diagnostic: sounddevice input callbacks (real-time capture count)
         self._mic_reads = 0  # diagnostic: mic_read() calls from run_conversation
@@ -1346,6 +1434,8 @@ class SoundDeviceIO:
                 "primed": bool(self._primed),
                 "primed_once": bool(self._primed_once),
                 "rebuffering": bool(self._rebuffer),
+                "rebuilding": bool(self._rebuilding),
+                "ducked": bool(self._ducked),
                 "muted": bool(self._muted),
                 "barge_in_hold": time.monotonic() < float(self._barge_in_until),
                 "queued_samples": queued,
@@ -1409,9 +1499,11 @@ class SoundDeviceIO:
                 self._muted = True
                 self._primed = False
                 self._rebuffer = False
+                self._rebuilding = False
                 if self._chunks is not None:
                     self._chunks.clear()
                     self._queued = 0
+                    self._voice_queued = 0
             else:
                 was_muted = self._muted
                 self._muted = False
@@ -1420,6 +1512,20 @@ class SoundDeviceIO:
                     # Only on a true mute→unmute edge. A second unmute must not skip keep-wait.
                     self._rebuffer = True
                     self._last_play_mono = time.monotonic()
+
+    def set_interrupt_sensitivity(self, sensitivity: str) -> None:
+        """R55b: set before `open()`; a change applies from the next call."""
+        self.interrupt_sensitivity = sensitivity
+        self._barge_gate = BargeInGate(self._sr, sensitivity)
+
+    def _apply_gain_locked(self, played: Any) -> None:
+        """R55a: scale what is about to be heard, ramping from the last gain."""
+        target = DUCK_GAIN if self._ducked else 1.0
+        if played.size and (target != 1.0 or self._gain != 1.0):
+            n = min(int(played.size), max(1, int(self._play_sr * DUCK_RAMP_S)))
+            played[:n] *= self._np.linspace(self._gain, target, n, dtype=self._np.float32)
+            played[n:] *= target
+        self._gain = target
 
     def _start_samples(self) -> int:
         """First phrase waits for preroll. Floor dip waits for refill. Idle gap waits for keep."""
@@ -1475,9 +1581,11 @@ class SoundDeviceIO:
             if head.size <= extra:
                 self._chunks.popleft()
                 self._queued = max(0, self._queued - int(head.size))
+                self._voice_queued = max(0, self._voice_queued - int(head.size))
             else:
                 self._chunks[0] = head[extra:]
                 self._queued = max(0, self._queued - extra)
+                self._voice_queued = max(0, self._voice_queued - extra)
                 break
 
     def _enqueue_mic(self, flat: Any) -> None:
@@ -1503,22 +1611,31 @@ class SoundDeviceIO:
             except queue_mod.Full:
                 pass
 
-    def _drop_playback_for_barge_in(self) -> None:
+    def _model_audible(self, now: float) -> bool:
+        """R56: model speech is still queued, or the callback played some in the last PLAY_AUDIBLE_S."""
+        return self._voice_queued > 0 or now - self._voice_out_mono < PLAY_AUDIBLE_S
+
+    def _drop_playback_for_barge_in(self, *, hold: bool = True) -> None:
         """Clear queued agent audio when the user starts talking over it.
 
         Non-blocking: the mic callback must not wait on the speaker callback's lock.
+        `hold=False` (R56) is the user's own turn: the queue holds only quiet frames, and the
+        answer that follows must not be dropped.
         """
         # Hold even if the speaker callback currently owns the lock: play() must
         # still drop leftover 0x01 until the next dump succeeds.
-        self._barge_in_until = time.monotonic() + BARGE_IN_HOLD_S
+        if hold:
+            self._barge_in_until = time.monotonic() + BARGE_IN_HOLD_S
         if not self._lock.acquire(blocking=False):
             return
         try:
             if self._chunks and self._queued > 0:
                 self._chunks.clear()
                 self._queued = 0
+                self._voice_queued = 0
                 self._primed = False
                 self._rebuffer = True
+                self._rebuilding = False
         finally:
             self._lock.release()
 
@@ -1543,16 +1660,26 @@ class SoundDeviceIO:
         self._primed = False
         self._primed_once = False
         self._rebuffer = False
+        self._rebuilding = False
         self._barge_in_until = 0.0
+        self._barge_gate = BargeInGate(self._sr, self.interrupt_sensitivity)
+        self._ducked = False
+        self._gain = 1.0
+        self._voice_queued = 0
+        self._voice_out_mono = float("-inf")
+        self._leftover_mono = float("-inf")
         self._reset_audio_stats()
 
         def _in(indata: Any, _frames: int, _time: Any, _status: Any) -> None:
             self._mic_blocks += 1
             flat = np.asarray(indata, dtype=np.float32).reshape(-1)
             self._mic_level = block_level(np, flat)
-            self._mic_level_at = time.monotonic()
-            if self._mic_level >= BARGE_IN_LEVEL:
-                self._drop_playback_for_barge_in()
+            now = time.monotonic()
+            self._mic_level_at = now
+            held = now < self._barge_in_until and now - self._leftover_mono < BARGE_IN_LEFTOVER_S
+            if self._barge_gate.feed(self._mic_level, int(flat.size), held=held):
+                self._drop_playback_for_barge_in(hold=held or self._model_audible(now))
+            self._ducked = self._barge_gate.counting
             self._enqueue_mic(flat.copy())
 
         def _out(outdata: Any, frames: int, _time: Any, _status: Any) -> None:
@@ -1570,8 +1697,10 @@ class SoundDeviceIO:
                         # Hold can start while this callback holds the lock, so dump here too.
                         self._chunks.clear()
                         self._queued = 0
+                        self._voice_queued = 0
                         self._primed = False
                         self._rebuffer = True
+                        self._rebuilding = False
                     self._silent_cb_n += 1
                     self._cb_n += 1
                     self._last_need = int(want)
@@ -1593,6 +1722,12 @@ class SoundDeviceIO:
                         elif self._queued > 0:
                             # Moshi is feeding again. Waiting for four frames here is the live gulp.
                             waiting = False
+                    if self._rebuilding:
+                        if time.monotonic() - self._last_play_mono >= PLAY_IDLE_UNPRIME_S:
+                            self._rebuilding = False  # play() stopped: the usual waits decide
+                        else:
+                            waiting = self._queued < self._play_frame_samples() * PLAY_REBUILD_FRAMES
+                            self._rebuilding = waiting
                     if waiting:
                         self._silent_cb_n += 1
                         self._cb_n += 1
@@ -1611,6 +1746,7 @@ class SoundDeviceIO:
                             else:
                                 self._chunks[0] = head[take_n:]
                             self._queued = max(0, self._queued - take_n)
+                            self._voice_queued = max(0, self._voice_queued - take_n)
                             filled += take_n
                             need -= take_n
                         if self._primed and need > 0:
@@ -1620,6 +1756,7 @@ class SoundDeviceIO:
                             recent = since < PLAY_RECENT_S
                             if had > 0 or recent:
                                 self._underruns += 1
+                                self._rebuilding = True
                             else:
                                 self._idle_cb_n += 1
                                 if since >= PLAY_IDLE_UNPRIME_S:
@@ -1637,9 +1774,12 @@ class SoundDeviceIO:
                             self._max_queue = self._queued
                 self._last_need = int(want)
                 self._last_filled = int(filled)
+                self._apply_gain_locked(buf[:filled])
                 # Level of what was actually played (silence while waiting reads 0).
                 self._out_level = block_level(np, buf[:filled]) if filled else 0.0
                 self._out_level_at = time.monotonic()
+                if self._out_level > 0.0:
+                    self._voice_out_mono = self._out_level_at
                 dt_ms = (time.perf_counter() - t0) * 1000.0
                 self._last_cb_ms = dt_ms
                 if dt_ms > self._max_cb_ms:
@@ -1695,6 +1835,7 @@ class SoundDeviceIO:
         if chunk.size == 0:
             return
         chunk = self._np.asarray(chunk, dtype=self._np.float32).reshape(-1).copy()
+        voiced = block_level(self._np, chunk) > 0.0  # R56: the same test as the conversation's echo-mute
         now = time.monotonic()
         with self._lock:
             if self._out is None or self._chunks is None:
@@ -1702,6 +1843,8 @@ class SoundDeviceIO:
             if self._muted:
                 return
             if now < self._barge_in_until:
+                if voiced:
+                    self._leftover_mono = now
                 return
             if self._last_play_mono:
                 gap = (now - self._last_play_mono) * 1000.0
@@ -1711,6 +1854,8 @@ class SoundDeviceIO:
             self._last_play_mono = now
             self._chunks.append(chunk)
             self._queued += int(chunk.size)
+            if voiced:
+                self._voice_queued = self._queued
             self._play_n += 1
             self._play_samples += int(chunk.size)
             if self._queued > self._max_queue:
@@ -1731,10 +1876,12 @@ class SoundDeviceIO:
             self._primed = False
             self._primed_once = False
             self._rebuffer = False
+            self._rebuilding = False
             self._muted = False
             self._barge_in_until = 0.0
             self._chunks = None
             self._queued = 0
+            self._voice_queued = 0
         snap = self.snapshot()
         snap["open"] = False
         store_last_speaker(snap)
@@ -1849,6 +1996,7 @@ def talk(
             session=session,
             tool_broker=tool_broker,
             on_utterance=on_utterance,
+            sensitivity=getattr(io, "interrupt_sensitivity", "normal"),
         )
     finally:
         if timer is not None:

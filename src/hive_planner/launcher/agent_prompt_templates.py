@@ -209,27 +209,27 @@ Question: <what to mine, or leave blank for the active feature's open unknowns>"
 
 Start the project's continuous bug-hunt loop now. Read @.cursor/commands/bug-hunt.md (or @scripts/bug-hunt.md if the command is missing) and do the first iteration in this turn, then end the turn.
 
-One iteration is one inference pass. Write the continue file named in the script (`file`, `scenario`, `outcome`) and end the turn. The stop hook appends the rank row from that continue file. The stop hook waits the script's pause: a positive number of seconds is not skippable, and 0 means it does not wait. Then the hook starts the next inference pass. Do not ask whether to continue. Enable, the fix ceiling, and Pause seconds live on a Controls block (Home → Loop controls, Bug hunt). The Pause seconds box starts at 10. Clearing it still means 10. Enter 0 to skip the wait. The fix ceiling field defaults to 50. Do not explain how to invoke the command.""",
+One iteration is one inference pass. Write the continue file named in the script (`file`, `scenario`, `outcome`) and end the turn. The stop hook appends the rank row from that continue file. The stop hook waits the script's pause: a positive number of seconds is not skippable, and 0 means it does not wait. Then the hook starts the next inference pass. Do not ask whether to continue. On the Controls tab this is a block with Loop set to Bug hunt, then Run; its Stop after this many fixes drop-down sets the ceiling (50 by default). The pause starts at 10 seconds; `py -3.11 -m hive_planner bug-hunt --pause-seconds` changes it, and 0 skips the wait. Do not explain how to invoke the command.""",
         ),
         AgentPromptTemplate(
             id="change.implementation_loop",
             title="Start the implementation loop",
-            description="Trigger the installed post-spec coding loop from chat (implementation loop or code spec), or use Controls Install CodeSpec / Run instead of typing.",
+            description="Trigger the installed post-spec coding loop from chat (implementation loop or code spec), or use Controls (the Code Spec block, then Run) instead of typing.",
             prompt="""implementation loop
 
 Start this project's implementation loop now. Read @.cursor/commands/implementation-loop.md (or @scripts/implementation-loop.md if the command is missing) and execute it in this turn.
 
-Hive Planner calls this loop CodeSpec on the Controls tab. Home has a CodeSpec button and Loop controls. Each block has its own Run, including Enable and Check pack, then Status, Start, Handoff, Check, Accept, and Commit. Saying code spec in chat is the same start. Controls Install CodeSpec installs on the IDE window in front. Chat and Controls are both valid. Do not explain how to invoke the command.""",
+Hive Planner calls this loop CodeSpec; on the Controls tab it is the Code Spec block, then Run. Saying code spec in chat is the same start. If state.json already shows the feature running, do not run start again. Do not explain how to invoke the command.""",
         ),
         AgentPromptTemplate(
             id="change.agnostic_loop",
             title="Start the agnostic loop",
-            description="Trigger the pause-cycle kit chooser (hive-loop-kit), or Home → Loop controls (Agnostic loop Run).",
+            description="Trigger the pause-cycle kit chooser (hive-loop-kit), or use Controls (the Agnostic loop block, then Run).",
             prompt="""agnostic loop
 
 Start this project's agnostic loop now. Read @.cursor/commands/agnostic-loop.md (or @scripts/agnostic-loop.md if the command is missing) and execute it in this turn.
 
-This is not CodeSpec and not a bug hunt. Enable is Run on an Agnostic loop block. Home → Loop controls (Agnostic loop Enable) installs the same files. Do not explain how to invoke the command.""",
+This is not CodeSpec and not a bug hunt. On the Controls tab it is the Agnostic loop block, then Run; Home → Update installs the files. If state.json has a sequence, do not arm or choose. Do not explain how to invoke the command.""",
         ),
         AgentPromptTemplate(
             id="planning.external_rosetta",

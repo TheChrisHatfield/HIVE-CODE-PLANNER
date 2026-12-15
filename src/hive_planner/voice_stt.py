@@ -119,7 +119,7 @@ class FasterWhisperAdapter:
     name = STT_PIN_PROVIDER
     cancel_on_interruption = False
 
-    def __init__(self, model_dir: Path) -> None:
+    def __init__(self, model_dir: Path, *, cpu_threads: int = 0, num_workers: int = 1) -> None:
         self.model_dir = Path(model_dir)
         if not (self.model_dir / "model.bin").is_file():
             raise SttError("stt_model_missing")
@@ -129,7 +129,8 @@ class FasterWhisperAdapter:
             raise SttError("stt_unavailable") from exc
         try:
             self._model: Any = WhisperModel(
-                str(self.model_dir), device=STT_PIN_DEVICE, compute_type=STT_PIN_COMPUTE_TYPE
+                str(self.model_dir), device=STT_PIN_DEVICE, compute_type=STT_PIN_COMPUTE_TYPE,
+                cpu_threads=cpu_threads, num_workers=num_workers  # 0 threads: the library's default
             )
         except Exception as exc:  # corrupt/partial model, CTranslate2 load error, OSError
             raise SttError("stt_unavailable") from exc

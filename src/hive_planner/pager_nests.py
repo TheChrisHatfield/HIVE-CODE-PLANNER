@@ -306,7 +306,7 @@ def send(root: Path, address: str, sender: str, body: str, *, as_cluster: str | 
     if not remote["nest"]["enabled"]:
         raise pager.PagerError(f"Nest {peer!r} has Nest communication switched off")
     from_slot = pager.resolve_slot(config, sender)
-    bound = pager.bound_slot()
+    bound = pager.bound_slot(root)
     if bound and from_slot != bound:
         raise pager.PagerError(f"HIVE_PAGER_SLOT is {bound!r}; this session may not send as {from_slot!r}")
     if as_cluster is not None:
@@ -320,7 +320,7 @@ def send(root: Path, address: str, sender: str, body: str, *, as_cluster: str | 
         thread = parent.get("thread") or parent["id"]
         # Each repo holds only the pages delivered to it, so a conversation across two is judged on both:
         # without this it ran to twice the hop limit, and closing it here did not stop replies from here.
-        pager._thread_gate(root, thread, config["timing"], extra_hops=pager._hops(remote_root, thread))
+        pager._thread_gate(root, thread, config["timing"], extra_hops=pager._loop_hops(remote_root, thread))
     kind, name = _target(remote_root, remote, me, target, reply_to, parent)
     common = dict(reply_to=reply_to, thread=thread, from_nest=me, **kwargs)
     if kind == "cluster":

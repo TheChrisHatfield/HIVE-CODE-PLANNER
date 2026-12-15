@@ -14,8 +14,12 @@ from hive_planner.agnostic_loop import install_agnostic_loop
 from hive_planner.bootstrap import _bootstrap_rule_names, init_project
 from hive_planner.config import RepoPaths
 from hive_planner.ground_truth_mine import install_ground_truth_mine
-from hive_planner.implementation_loop import install_implementation_loop
-from hive_planner.launcher.service import run_update_linked_repo
+from hive_planner.implementation_loop import (
+    install_implementation_loop,
+    render_cursor_command,
+    render_role_coordinator,
+)
+from hive_planner.launcher.service import run_deploy_agent_handoff, run_update_linked_repo
 from hive_planner.vendor_sync import same_content
 
 HIVE = Path(__file__).resolve().parents[1]
@@ -105,9 +109,27 @@ def test_installed_features_are_refreshed(project: Path, source: Path) -> None:
         assert (project / result["backup_dir"] / rel).read_text(encoding="utf-8") == "OLD\n"
 
 
-def test_update_adds_no_feature_the_project_lacks(project: Path) -> None:
-    for name in ("implementation-loop", "agnostic-loop", "ground-truth-on-mine"):
-        assert not (project / ".cursor" / "commands" / f"{name}.md").exists()
+def test_update_sets_up_the_controls_loops_and_nothing_else(project: Path) -> None:
+    for name in ("implementation-loop", "agnostic-loop", "bug-hunt"):
+        assert (project / ".cursor" / "commands" / f"{name}.md").is_file()
+    assert not (project / ".cursor" / "commands" / "ground-truth-on-mine.md").exists()
+    assert _update(project, source=HIVE)["added_loops"] == []  # already there: not added twice
+
+
+def test_update_names_the_loops_it_added_and_deploy_adds_none(tmp_path: Path, source: Path) -> None:
+    target = tmp_path / "bare"
+    init_project(RepoPaths(root=HIVE), target, name="bare", agent_handoff="unified")
+    deployed = run_deploy_agent_handoff(target, hive_planner_root=source)
+    assert deployed["ok"], deployed
+    assert not (target / ".cursor" / "commands" / "agnostic-loop.md").exists()
+    assert _update(target, source)["added_loops"] == ["Code Spec", "Agnostic loop", "Bug hunt light"]
+
+
+def test_update_keeps_the_installed_team_size(project: Path, source: Path) -> None:
+    install_implementation_loop(project, "4-pack", force_pack=True)
+    assert _update(project, source)["added_loops"] == []
+    state = project / ".hive" / "implementation-loop" / "state.json"
+    assert '"pack": "4-pack"' in state.read_text(encoding="utf-8")
 
 
 def test_broken_feature_is_reported_and_the_rest_still_updates(project: Path, source: Path) -> None:
@@ -280,3 +302,116 @@ def test_installed_package_includes_every_template_file() -> None:
         if p.is_file() and "__pycache__" not in p.parts
     }
     assert sorted(wanted - shipped) == []
+
+
+def test_update_brings_the_current_code_spec_text(project: Path, source: Path) -> None:
+    """An older CodeSpec install gets this Hive's role text, and keeps its progress and commands."""
+    install_implementation_loop(project, "1-pack")
+    loop = project / ".hive" / "implementation-loop"
+    state = json.loads((loop / "state.json").read_text(encoding="utf-8"))
+    state.update(feature="some-feature", status="running", current_task="T007", round_trips=3)
+    (loop / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    (loop / "commands.json").write_text(
+        json.dumps({"build": "mine", "test:quick": "", "test:full": "mine too", "push": False}), encoding="utf-8"
+    )
+    stale = [
+        ".hive/implementation-loop/roles/coordinator.md",
+        ".cursor/commands/implementation-loop.md",
+        ".cursor/rules/implementation-loop.mdc",
+    ]
+    for rel in stale:
+        (project / rel).write_text("an older Hive wrote this\n", encoding="utf-8")
+    kept = {name: (loop / name).read_bytes() for name in ("state.json", "commands.json")}
+
+    result = _update(project, source)
+
+    assert set(stale) <= set(result["files_written"])
+    coordinator = (project / stale[0]).read_text(encoding="utf-8")
+    assert same_content(coordinator.encode(), render_role_coordinator("1-pack").encode())
+    assert "feature_lock" in coordinator  # R14 reaches the project
+    assert same_content((project / stale[1]).read_bytes(), render_cursor_command("1-pack").encode())
+    for name, before in kept.items():
+        assert (loop / name).read_bytes() == before, name
+    for rel in stale:
+        assert (project / result["backup_dir"] / rel).read_text(encoding="utf-8") == "an older Hive wrote this\n"
+    assert _update(project, source)["files_written"] == []  # a second Update has nothing left to do
+
+
+def test_update_refreshes_code_spec_when_its_progress_file_is_gone(project: Path, source: Path) -> None:
+    """A clone that keeps `.hive` out of git has the command but no state.json. It keeps its team size."""
+    install_implementation_loop(project, "4-pack", force_pack=True)
+    loop = project / ".hive" / "implementation-loop"
+    shutil.rmtree(loop)
+    (project / ".cursor/rules/implementation-loop.mdc").write_text("an older Hive wrote this\n", encoding="utf-8")
+
+    result = _update(project, source)
+
+    assert not result["warnings"], result["warnings"]
+    assert result["added_loops"] == []
+    assert "an older Hive" not in (project / ".cursor/rules/implementation-loop.mdc").read_text(encoding="utf-8")
+    assert json.loads((loop / "state.json").read_text(encoding="utf-8"))["pack"] == "4-pack"
+    assert (loop / "roles" / "coder.md").is_file()
+
+
+def test_update_keeps_four_roles_when_nothing_names_the_team(project: Path, source: Path) -> None:
+    """No state.json and an edited command heading: the coder's role file still says four roles."""
+    install_implementation_loop(project, "4-pack", force_pack=True)
+    loop = project / ".hive" / "implementation-loop"
+    (loop / "state.json").unlink()
+    command = project / ".cursor/commands/implementation-loop.md"
+    command.write_text(
+        command.read_text(encoding="utf-8").replace("# Implementation loop (4-pack)", "# Implementation loop"),
+        encoding="utf-8",
+    )
+
+    result = _update(project, source)
+
+    assert json.loads((loop / "state.json").read_text(encoding="utf-8"))["pack"] == "4-pack"
+    assert (loop / "roles" / "coder.md").is_file()
+    assert not result.get("files_removed")
+
+
+def test_update_that_ends_incomplete_still_refreshes_the_copies_for_other_agents(
+    project: Path, source: Path
+) -> None:
+    """The rule is rewritten before the unrelated failure, so its copy must not be left behind."""
+    from hive_planner.implementation_loop import render_cursor_rule
+    from hive_planner.launcher import ide_agent_files
+
+    install_implementation_loop(project, "1-pack")
+    rule = project / ".cursor/rules/implementation-loop.mdc"
+    rule.write_text(render_cursor_rule().replace("# Implementation loop trigger", "# OLD"), encoding="utf-8")
+    assert ide_agent_files.write_agent_files(project, "claude")["ok"]
+    copy = project / ".claude/rules/implementation-loop.md"
+    assert "# OLD" in copy.read_text(encoding="utf-8")
+    agents = project / "AGENTS.md"
+    agents.write_text(
+        agents.read_text(encoding="utf-8").replace("**example-feature**", "**ghost-feature**"), encoding="utf-8"
+    )
+    # A folder where a lane file belongs: the one gap Update cannot fill.
+    (project / "docs/delta/20_micro/ghost-feature.md").mkdir(parents=True)
+
+    result = run_update_linked_repo(project, hive_planner_root=source)
+
+    assert result["ok"] is False
+    assert "# OLD" not in rule.read_text(encoding="utf-8")
+    assert "# OLD" not in copy.read_text(encoding="utf-8")
+
+
+def test_a_file_that_cannot_be_replaced_leaves_no_stray_copy(project: Path, source: Path) -> None:
+    import os
+    import stat
+
+    install_implementation_loop(project, "1-pack")
+    role = project / ".hive/implementation-loop/roles/coordinator.md"
+    role.write_text("an older Hive wrote this\n", encoding="utf-8")
+    os.chmod(role, stat.S_IREAD)
+    try:
+        result = _update(project, source)
+    finally:
+        os.chmod(role, stat.S_IWRITE | stat.S_IREAD)
+
+    if role.read_text(encoding="utf-8") == "an older Hive wrote this\n":  # where read-only stops a replace
+        assert any("Implementation loop was not updated" in line for line in result["warnings"])
+    assert not role.with_name("coordinator.md.tmp").exists()
+    assert not any(rel.endswith(".tmp") for rel in result["files_written"])

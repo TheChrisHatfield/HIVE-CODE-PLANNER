@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Send to Hive</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main>
+      <h1>Chat → Hive Planner</h1>
+      <p class="hint">
+        Open any web chat, then download it as a Markdown file or send it to your Hive project.
+      </p>
+      <button id="download" type="button">Download Markdown</button>
+      <label id="project-row" hidden>
+        Save to project
+        <select id="project"></select>
+      </label>
+      <button id="export" type="button">Send conversation to Hive</button>
+      <p id="project-note" class="hint" hidden></p>
+      <p id="status" class="status" aria-live="polite"></p>
+      <p id="version" class="hint"></p>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

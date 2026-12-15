@@ -195,6 +195,41 @@ def orb_image(
     return _build(size, out_scale, paint)
 
 
+def chat_button_image(kind: str, size: int, out_scale: int = 1):
+    """The round buttons of the Messages compose box (pager_system R135): "send" (an up arrow), "mic",
+    "mic_on" (a red disc with a stop square) and "mic_busy" (three dots), `size` pixels across."""
+
+    def paint(d) -> None:
+        u = size / 32  # the shapes are laid out on a 32-unit button
+
+        def box(x0, y0, x1, y1):
+            return _box(x0 * u, y0 * u, x1 * u, y1 * u)
+
+        def stroke(p0, p1, color, width):
+            _stroke(d, (p0[0] * u, p0[1] * u), (p1[0] * u, p1[1] * u), color, width * u)
+
+        fill = {"send": COLORS["primary"], "mic": COLORS["secondary"], "mic_on": COLORS["error"],
+                "mic_busy": COLORS["secondary"]}[kind]
+        d.ellipse(box(0, 0, 32, 32), fill=_rgba(fill))
+        if kind == "send":
+            stroke((16, 23), (16, 10), WHITE, 2.6)
+            stroke((10.5, 15), (16, 9.5), WHITE, 2.6)
+            stroke((21.5, 15), (16, 9.5), WHITE, 2.6)
+        elif kind == "mic":
+            ink = _rgba(COLORS["fg"])
+            d.rounded_rectangle(box(12.8, 6.5, 19.2, 18.5), radius=3.2 * u * SS, fill=ink)
+            d.arc(box(9, 9.5, 23, 22.5), start=0, end=180, fill=ink, width=round(2 * u * SS))
+            stroke((16, 22), (16, 25), ink, 2)
+            stroke((12, 25.5), (20, 25.5), ink, 2)
+        elif kind == "mic_on":
+            d.rounded_rectangle(box(11, 11, 21, 21), radius=2 * u * SS, fill=WHITE)
+        else:
+            for x in (10, 16, 22):
+                d.ellipse(box(x - 2, 14, x + 2, 18), fill=_rgba(COLORS["muted"]))
+
+    return _build(size, out_scale, paint)
+
+
 def to_photo(pil_image, master):
     """Wrap a PIL image for a Tk canvas. Keep the returned object alive while it is shown."""
     from PIL import ImageTk

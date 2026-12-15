@@ -6,6 +6,7 @@ Adapted from microsoft/agentic-loops (MIT, copyright Mr. Das, 2026).
 from __future__ import annotations
 from hive_planner.pid_check import pid_alive as _pid_is_running
 
+import functools
 import json
 import os
 import re
@@ -217,6 +218,7 @@ class ReadinessReport:
     pack: str = ""
     pr_url: str = ""
     state_status: str = ""
+    feature_lock: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -229,6 +231,7 @@ class ReadinessReport:
             "pack": self.pack,
             "pr_url": self.pr_url,
             "state_status": self.state_status,
+            "feature_lock": self.feature_lock,
         }
 
 
@@ -249,7 +252,11 @@ def _write_text_atomic(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    try:
+        tmp.replace(path)
+    except OSError:
+        tmp.unlink(missing_ok=True)  # a read-only or locked target: leave no stray file beside it
+        raise
 
 
 def _write_json(path: Path, data: dict[str, Any]) -> None:
@@ -549,9 +556,13 @@ py -3.11 -m hive_planner implementation-loop commit
 
 If this is a {pack}, the coordinator {'performs implement, then Python check, then commit' if pack == PACK_1 else 'delegates the coder; Python runs check (build / test:quick / wiring audit); commit after a passing check'}. Review and sign-off are not loop gates.
 
+If `.hive/implementation-loop/state.json` already shows `status` `running` for the feature (Controls starts it), do not run `start` again: continue with `handoff`.
+
 If a bug hunt is already in progress, finish or pause it before starting this loop.
 
-On checker fail or stall the stop hook pings this chat. Continue the current task. After a passing commit, if open tasks remain, the stop hook pings for the next task. Do not wait for the human to say continue.
+`accept --role <role>` reads that role's own entry in `result.md`, so write the entry first. A 1-pack goes from `check` to `commit` and needs no `accept`.
+
+After a failed check or a stall, continue the current task; after a passing commit, take the next open task. A project with the loop's stop hook gets a ping for each; without one, go on yourself. Do not wait for the human to say continue.
 
 Do not merge, force-push, or deploy. Do not push to trunk yourself; `commit` pushes there only when the `allow_trunk` setting is on.
 """
@@ -570,7 +581,9 @@ def render_role_coordinator(pack: str) -> str:
         "",
         "1. Run `py -3.11 -m hive_planner implementation-loop start --feature <feature>`. If it exits 2, report the blocked reason and stop. `start` re-tests a block left by a failed push or end-of-section check, so once that cause is fixed, run `start` again; it needs no `--force-feature`. Any other block is the human's decision.",
         "2. Load `docs/specs/<feature>/spec.md`, `plan.md`, and `tasks.md`.",
-        "3. Unrelated dirty paths are classified by scope and confidence. Feature-scoped paths are baseline; high/medium confidence starts automatically, while low-confidence executable or configuration dirt requires `--allow-dirty`. Do not stash or discard changes. Declared file overlap blocks start unless the human passed `--allow-overlap`. `--force-feature` and `--allow-dirty` do not skip that overlap block.",
+        "3. A feature whose `plan.md` has a `## File targets` table is locked to those files plus its spec, plan, tasks and micro brief (`feature_lock: true` in the `start` result). Files changed anywhere else do not block `start` and need no `--allow-dirty`. Do not stash or discard changes.",
+        "4. A feature with no File targets table is not locked. Unrelated dirty paths are classified by scope and confidence: high/medium confidence starts automatically, while low-confidence executable or configuration dirt requires `--allow-dirty`. To lock it, the human adds the table to `plan.md`.",
+        "5. Declared file overlap blocks start unless the human passed `--allow-overlap`. `--force-feature` and `--allow-dirty` do not skip that overlap block.",
         "",
         "## One task",
         "",
@@ -592,6 +605,8 @@ def render_role_coordinator(pack: str) -> str:
         "",
         "Run `implementation-loop commit` after the checker outcome is `pass`. Do not wait for reviewer or sign-off. Do not `git commit` yourself. Python commits product files, `tasks.md`, and any `plan.md` edit, leaves `.hive/` unstaged, and uses a message with the feature id and task id or a 6–10 word slug.",
         "",
+        "For a locked feature, `commit` takes only the feature's set: its spec, plan, tasks, micro brief and every changed file the File targets name, including one already changed before `start`. Before `commit`, add a row for each file this task changed that the table does not name (a row may be a file, a folder ending in `/`, or a pattern such as `tests/test_name*.py`), or that file stays uncommitted. The result lists what was left in `outside_scope`; other work there is left alone.",
+        "",
         "Do not merge, force-push, or deploy. Do not push to trunk yourself; `commit` pushes there only when the `allow_trunk` setting is on.",
         "",
         "Python pushes when `push` is true and `origin` exists. If push fails, the commit is kept, `status` is `blocked`, and you ask the human. Do not retry silently.",
@@ -602,7 +617,7 @@ def render_role_coordinator(pack: str) -> str:
         "",
         "At the end of a slice run `test:full` from `commands.json`. On failure, set `status` to `blocked`, keep the commits, add no repair task, and ask the human.",
         "",
-        "Continue to the next task when the checker passed and no assumption is unresolved. After `commit`, Python writes continue.json `next-task` when open tasks remain; the stop hook pings this chat. Do not wait for the human. Pause only when a task line still has `Assumption: unresolved`.",
+        "Continue to the next task when the checker passed and no assumption is unresolved. After `commit`, Python writes continue.json `next-task` when open tasks remain; a project with the loop's stop hook gets a ping, and without one you take the next task yourself. Do not wait for the human. Pause only when a task line still has `Assumption: unresolved`.",
         "",
         "## Retrospective",
         "",
@@ -638,6 +653,7 @@ You implement the single task named in `.hive/implementation-loop/handoff.md`. Y
 
 - Read `docs/specs/<feature>/spec.md` and `plan.md` before editing.
 - Change only what the task asks for.
+- When you change a file the plan's `## File targets` table does not name, say so in your `result.md` evidence, so the coordinator can add its row before `commit`; otherwise it is not committed.
 - Record assumptions on the task in `tasks.md` as a marked line: `Assumption: ...` or `Assumption: unresolved ...`.
 - Leave the work uncommitted when you return.
 - If you hit a blocking question, append a `result.md` entry with `outcome: fail` and the `question` field. Do not guess.
@@ -871,6 +887,7 @@ def assess_implementation_readiness(root: Path, feature: str) -> ReadinessReport
             feature=feature,
             missing=[],
             blocked_reason="complete",
+            feature_lock=_feature_locked(root, feature),
             **_state_report_fields(state, feature),
         )
 
@@ -890,6 +907,7 @@ def assess_implementation_readiness(root: Path, feature: str) -> ReadinessReport
         feature=feature,
         missing=missing,
         blocked_reason="; ".join(missing) if missing else _saved_block_reason(state),
+        feature_lock=_feature_locked(root, feature),
         **_state_report_fields(state, feature),
     )
 
@@ -905,6 +923,16 @@ def read_installed_pack(root: Path) -> str | None:
         return None
     pack = str(state.get("pack", ""))
     return pack if pack in VALID_PACKS else None
+
+
+def pack_named_in_command(root: Path) -> str | None:
+    """The pack the installed command was written for, for a project whose state.json is gone."""
+    try:
+        text = (root.resolve() / COMMAND_PATH).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = re.search(r"^# Implementation loop \((1-pack|4-pack)\)", text, re.MULTILINE)
+    return match.group(1) if match else None
 
 
 class CoordinatorError(Exception):
@@ -930,6 +958,10 @@ class CoordinatorReport:
     dirty_confidence_tier: str = "high"
     dirty_confidence_reasons: list[str] = field(default_factory=list)
     dirty_auto_start: bool = True
+    # R14: the plan names this feature's files, so files outside them neither block nor get judged.
+    feature_lock: bool = False
+    # R14, commit: files outside a locked feature's set that changed since start and were left uncommitted.
+    outside_scope: list[str] = field(default_factory=list)
     commit: str = ""
     next_role: str = ""
     pr_url: str = ""
@@ -954,6 +986,8 @@ class CoordinatorReport:
             "dirty_confidence_tier": self.dirty_confidence_tier,
             "dirty_confidence_reasons": self.dirty_confidence_reasons,
             "dirty_auto_start": self.dirty_auto_start,
+            "feature_lock": self.feature_lock,
+            "outside_scope": self.outside_scope,
             "commit": self.commit,
             "next_role": self.next_role,
             "pr_url": self.pr_url,
@@ -1232,8 +1266,12 @@ def _is_repo_root_agents_md(path: str) -> bool:
     return posix == "AGENTS.md"
 
 
-def _paths_for_commit(root: Path, feature: str, baseline: list[str]) -> list[str]:
+def _paths_for_commit(root: Path, feature: str, baseline: list[str], generated: set[str] = frozenset()) -> list[str]:
     now = _unrelated_dirty(_dirty_paths(root))
+    if _feature_locked(root, feature):
+        # R14: the feature's own files and what this commit just regenerated, whatever else changed.
+        owned = _locked_feature_paths(root, feature, now)
+        return [path for path in now if (path in owned or path in generated) and not _looks_secret(path)]
     baseline_set = set(baseline)
     keep = {
         f"docs/specs/{feature}/tasks.md",
@@ -1243,6 +1281,22 @@ def _paths_for_commit(root: Path, feature: str, baseline: list[str]) -> list[str
         path for path in now
         if (path in keep or path not in baseline_set) and not _looks_secret(path)
     ]
+
+
+def _locked_feature_paths(root: Path, feature: str, paths: list[str]) -> set[str]:
+    """The paths a locked feature owns (R14). Empty when the feature is not locked.
+
+    A locked commit takes these and nothing else, including ones already changed at start: the plan
+    names them as this feature's files, so leaving one behind would commit the task without its code.
+    """
+    if not _feature_locked(root, feature):
+        return set()
+    scope = _feature_scope(root, feature)
+    renamed = _renamed_from(root)
+    return {
+        path for path in paths
+        if any(_targets_overlap(name, target) for name in (path, renamed.get(path, "")) for target in scope)
+    }
 
 
 def _looks_secret(path: str) -> bool:
@@ -1276,9 +1330,15 @@ def _feature_scope(root: Path, feature: str) -> list[str]:
         f"docs/specs/{feature}/spec.md",
         f"docs/specs/{feature}/plan.md",
         f"docs/specs/{feature}/tasks.md",
+        f"docs/delta/20_micro/{feature}.md",
     ]
     scope = feature_docs + _plan_file_targets(root, feature)
     return list(dict.fromkeys(scope))
+
+
+def _feature_locked(root: Path, feature: str) -> bool:
+    """R14: a plan that names the feature's files locks the loop to them."""
+    return bool(_plan_file_targets(root, feature))
 
 
 def _feature_related_dirty(root: Path, feature: str, paths: list[str]) -> tuple[list[str], list[str]]:
@@ -1468,6 +1528,20 @@ def _assess_dirty_scope(
             "high",
             ["all dirty paths are feature-scoped or runtime"],
             confidence >= DIRTY_AUTO_START_THRESHOLD,
+        )
+    if _feature_locked(root, feature):
+        # R14. What is outside the feature's own files was changed before start, so the commit
+        # never takes it: there is nothing to classify and no reason to run a preflight.
+        return (
+            related,
+            unrelated,
+            1.0,
+            "high",
+            [
+                "feature lock: the plan's File targets name this feature's files",
+                f"{len(unrelated)} changed path(s) outside the feature are left alone and never committed by it",
+            ],
+            True,
         )
     # Hard-risk check runs before the documentation shortcut so secret-named
     # docs (for example `secrets.md`) cannot bypass the fail-closed gate.
@@ -2431,6 +2505,53 @@ def _target_ignored(key: str) -> bool:
     return key == ".hive" or key.startswith(".hive/")
 
 
+def _is_target_pattern(key: str) -> bool:
+    return "*" in key or "?" in key
+
+
+def _pattern_fixed_part(key: str) -> str:
+    """The text before the first wildcard."""
+    return re.split(r"[*?]", key, maxsplit=1)[0]
+
+
+@functools.lru_cache(maxsize=512)
+def _target_pattern_regex(key: str) -> re.Pattern[str]:
+    """`*` stays inside one folder name, `**` crosses folders, `?` is one character (R14)."""
+    parts: list[str] = []
+    index = 0
+    while index < len(key):
+        if key.startswith("**/", index):
+            parts.append("(?:.*/)?")
+            index += 3
+        elif key.startswith("**", index):
+            parts.append(".*")
+            index += 2
+        elif key[index] == "*":
+            parts.append("[^/]*")
+            index += 1
+        elif key[index] == "?":
+            parts.append("[^/]")
+            index += 1
+        else:
+            parts.append(re.escape(key[index]))
+            index += 1
+    return re.compile("".join(parts) + r"\Z")
+
+
+def _pattern_overlap(a: str, b: str) -> bool:
+    """One or both sides hold a wildcard."""
+    if _is_target_pattern(a) and _is_target_pattern(b):
+        # Whether two patterns share a file cannot be decided cheaply. Their fixed starts can be
+        # compared, which errs toward reporting an overlap.
+        fixed_a, fixed_b = _pattern_fixed_part(a), _pattern_fixed_part(b)
+        return fixed_a.startswith(fixed_b) or fixed_b.startswith(fixed_a)
+    pattern, path = (a, b) if _is_target_pattern(a) else (b, a)
+    if path.endswith("/"):  # a directory row: everything under it
+        fixed = _pattern_fixed_part(pattern)
+        return fixed.startswith(path) or path.startswith(fixed)
+    return _target_pattern_regex(pattern).match(path) is not None
+
+
 def _targets_overlap(left: str, right: str) -> bool:
     a = _target_compare_key(left)
     b = _target_compare_key(right)
@@ -2438,6 +2559,8 @@ def _targets_overlap(left: str, right: str) -> bool:
         return False
     if a == b:
         return True
+    if _is_target_pattern(a) or _is_target_pattern(b):
+        return _pattern_overlap(a, b)
     if a.endswith("/") and (b.startswith(a) or b + "/" == a):
         return True
     if b.endswith("/") and (a.startswith(b) or a + "/" == b):
@@ -2571,6 +2694,7 @@ def coordinator_start(
             dirty_confidence_tier=confidence_tier,
             dirty_confidence_reasons=confidence_reasons,
             dirty_auto_start=auto_start,
+            feature_lock=False,  # only a feature with no File targets table reaches this gate (R14)
         )
 
     tasks_text = _read_feature_tasks(root, feature, "start")
@@ -2618,6 +2742,7 @@ def coordinator_start(
         dirty_confidence_tier=confidence_tier,
         dirty_confidence_reasons=confidence_reasons,
         dirty_auto_start=auto_start,
+        feature_lock=_feature_locked(root, feature),
         next_role="coordinator" if state.pack == PACK_1 else "coder",
         detail=recovered,
     )
@@ -3206,13 +3331,24 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
     # Windows would turn every saved \r\n into \r\r\n, one more \r on each commit.
     tasks_path.write_text(checked, encoding="utf-8", newline="")
     try:
+        generated: set[str] = set()
         if not _slice_has_open_after(checked, heading):
             # test:full runs after this commit. Repair what is mechanical first, so it rides along.
+            before = set(_dirty_paths(root))
             _refresh_generated_files(root, feature)
+            # only files that were clean: a map someone else had already edited stays theirs
+            generated = {path for path in _unrelated_dirty(_dirty_paths(root)) if path not in before}
             checked = _read_feature_tasks(root, feature, "commit")
-        to_add = _paths_for_commit(root, feature, state.baseline_dirty)
+        to_add = _paths_for_commit(root, feature, state.baseline_dirty, generated)
         if not to_add:
             raise CoordinatorError("nothing to commit", action="commit", feature=feature, task=current)
+        locked = _feature_locked(root, feature)
+        outside: list[str] = []
+        if locked:  # changed since start, so possibly the task's work: name what is being left
+            now = _unrelated_dirty(_dirty_paths(root))
+            owned = _locked_feature_paths(root, feature, now)
+            left = set(now) - owned - set(to_add) - set(state.baseline_dirty)
+            outside = sorted(path for path in left if not _looks_secret(path))
     except (CoordinatorError, OSError):
         _restore_tasks_after_git_failure(root, tasks_path, tasks_text, [])
         raise  # a ticked box with no commit would read as done
@@ -3322,6 +3458,13 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
         write_codespec_continue(root, active=True, reason="next-task", pause_seconds=0)
 
     _save_state(root, state)
+    detail = ""
+    if outside:
+        detail = (
+            f"Feature lock: left uncommitted {len(outside)} file(s) that changed since the loop started and are "
+            "not in the plan's File targets: " + ", ".join(outside[:8]) + (" …" if len(outside) > 8 else "")
+            + ". If one is this task's work, add its row and commit it."
+        )
     return CoordinatorReport(
         ok=True,
         action="commit",
@@ -3331,6 +3474,9 @@ def coordinator_commit(root: Path) -> CoordinatorReport:
         blocked_reason=blocked_reason,
         commit=sha,
         dirty=leaked,
+        feature_lock=locked,
+        outside_scope=outside,
+        detail=detail,
         next_role=next_role,
         pr_url=state.pr_url,
     )

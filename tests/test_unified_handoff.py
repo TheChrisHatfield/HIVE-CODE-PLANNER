@@ -484,7 +484,7 @@ def test_init_unified_deploys_cl_plugin(tmp_path: Path) -> None:
     assert "Durable Workspace Facts" in agent_text
     assert "Integration wiring audit" in skill_text
     assert "spec-drift-check" in workflow.read_text(encoding="utf-8")
-    assert rev.read_text(encoding="utf-8").strip() == "3"
+    assert rev.read_text(encoding="utf-8").strip() == "4"
 
 
 def test_write_project_pins_refreshes_when_manifest_changes(tmp_path: Path) -> None:
@@ -1005,3 +1005,15 @@ def test_refresh_keeps_customized_seed_and_rewrites_a_changed_hive_file(tmp_path
     _copy_file(src, target, rel, force=False, written=second, refresh_changed=True, refresh_stats=stats)
     assert second == []
     assert stats["unchanged"] >= 1
+
+
+def test_a_checkout_deploys_its_own_cl_templates_not_a_bundled_copy(tmp_path: Path, monkeypatch) -> None:
+    """A packaged app can hold older files than the checkout whose manifest rev it stamps."""
+    from hive_planner import vendor_sync
+
+    bundled = tmp_path / "bundled"
+    monkeypatch.setattr(vendor_sync, "packaged_continual_learning_overlay_path", lambda: bundled)
+    source = Path(__file__).resolve().parents[1]
+    assert vendor_sync.resolve_continual_learning_overlay_path(source) == (
+        source / "src" / "hive_planner" / "vendor_templates" / "continual-learning"
+    )

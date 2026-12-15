@@ -597,8 +597,11 @@ def apply_ttk_style(root: tk.Misc) -> None:
     style.configure(
         "TCombobox", fieldbackground=card_colour, background=COLORS["secondary"], foreground=fg,
         bordercolor=COLORS["border"], lightcolor=card_colour, darkcolor=card_colour, arrowcolor=fg,
-        padding=m.field_pad,
+        padding=m.field_pad, arrowsize=24 if m.name == "touch" else 16,
     )
+    # R20: the closed field reads as large as the rows of its list (launcher/dropdown.py). A style
+    # cannot set a drop-down's font, so it goes through the option database, for fields made from now on.
+    root.option_add("*TCombobox.font", ("Segoe UI", 12 if m.name == "touch" else 11))
     style.map(
         "TCombobox",
         bordercolor=[("focus", COLORS["primary"])],
@@ -668,7 +671,9 @@ def touch_dragging() -> bool:
 
 
 def _has_own_drag(widget: tk.Misc) -> bool:
-    if widget.winfo_class() in _DRAG_OWNERS:
+    name = widget.winfo_class()
+    # A read-only drop-down has no text to select, so a swipe that starts on it scrolls the page (R20).
+    if name in _DRAG_OWNERS and not (name == "TCombobox" and widget.instate(["readonly"])):
         return True
     return bool(widget.bind("<B1-Motion>"))
 
@@ -865,6 +870,8 @@ def card_title(parent, text: str) -> None:
 _PILL_LOOKS = {
     "Primary": ("primary", "primary_light", "primary_light", "border", "card", "muted", FONT_BOLD),
     "Secondary": ("secondary", "border", "border", "secondary", "fg", "muted", FONT),
+    # a key that stays down: dark and bold, so it differs by more than hue
+    "Latched": ("fg", "fg", "fg", "muted", "card", "card", FONT_BOLD),
 }
 
 
@@ -891,7 +898,7 @@ def pill_style(parent: tk.Misc, kind: str) -> str:
             (("disabled",), COLORS[disabled], None),
             (("pressed",), COLORS[pressed], None),
             (("active",), COLORS[over], None),
-            (("focus",), COLORS[fill], COLORS["fg"]),
+            (("focus",), COLORS[fill], COLORS["primary" if fill == "fg" else "fg"]),
         ],
     )
     style = ttk.Style(parent._root())

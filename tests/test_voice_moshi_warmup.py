@@ -75,7 +75,7 @@ def test_talk_does_not_warm_up_and_opens_devices_after_handshake(no_sleep, monke
 
     monkeypatch.setattr(vm, "warm_up_session", spy_warm)
 
-    def fake_run(url, *, mic_read, speaker, stop, timeout, session, tool_broker, on_utterance):
+    def fake_run(url, *, mic_read, speaker, stop, timeout, session, tool_broker, on_utterance, sensitivity):
         order.append("run")
         stop.set()
         return {"error": ""}

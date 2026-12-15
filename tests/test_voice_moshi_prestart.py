@@ -7,10 +7,20 @@ from pathlib import Path
 
 import pytest
 
+from hive_planner import voice_gpu_budget as budget
 from hive_planner.config import RepoPaths
 from hive_planner.launcher.voice_panel_controller import VoicePanelController
 from hive_planner.voice_bot import VoiceBotConfig, save_voice_bot_config
 from hive_planner.voice_moshi_server import MoshiServerProcess
+
+
+@pytest.fixture(autouse=True)
+def _keep_voice_ready(monkeypatch):
+    """These tests are about the launch-time start, which R58 keeps behind "keep voice ready"."""
+    monkeypatch.setattr(
+        "hive_planner.voice_gpu_budget.load_prefs",
+        lambda _root: budget.RuntimePrefs(keep_voice_ready=True),
+    )
 
 
 def _save(root: Path, **fields) -> None:

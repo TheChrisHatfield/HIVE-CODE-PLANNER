@@ -5,12 +5,13 @@ import keyword
 import re
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from hive_planner import __version__
-from hive_planner.config import RepoPaths, is_repo_root
+from hive_planner.config import RepoPaths, is_repo_root, validate_feature_id
 from hive_planner.text_files import is_plain_utf8 as _hooks_json_is_plain_utf8
 from hive_planner.text_files import read_text as _read_hooks_json_text
 
@@ -394,8 +395,8 @@ def _install_agnostic_loop_artifacts(
 def _installed_features(target: Path) -> list[tuple[str, tuple[Path, ...], Callable[[], object]]]:
     """Optional features this project has, as (name, files they own, reinstall).
 
-    Update reruns each installer so a newer Hive reaches the project. It never adds a
-    feature the project does not have. A new feature that copies files into projects
+    Update reruns each installer so a newer Hive reaches the project. Refreshing adds
+    nothing; `_add_missing_loops` sets up the Controls loops afterwards. A new feature that copies files into projects
     belongs in this list.
     """
     from hive_planner import agnostic_loop as agnostic
@@ -407,10 +408,17 @@ def _installed_features(target: Path) -> list[tuple[str, tuple[Path, ...], Calla
     # The progress file stays behind when someone removes the loop; the command or rule
     # is what makes an agent run it, so one of those has to be there too.
     in_use = (target / coding.COMMAND_PATH).is_file() or (target / coding.RULE_PATH).is_file()
-    if state.is_file() and in_use:
+    if in_use:
 
         def reinstall_coding_loop() -> None:
-            pack = json.loads(state.read_text(encoding="utf-8-sig")).get("pack", "")
+            if state.is_file():
+                pack = json.loads(state.read_text(encoding="utf-8-sig")).get("pack", "")
+            else:
+                # A copy of the project without its `.hive` progress file (a fresh clone that keeps
+                # `.hive` out of git) still has the command, which says which team it was set up with.
+                # A command with no team in its heading: the coder's role file is only in a four-role set.
+                four_roles = (target / coding.ROLE_DIR / "coder.md").is_file()
+                pack = coding.pack_named_in_command(target) or (coding.PACK_4 if four_roles else coding.PACK_1)
             # The commands are the user's. The installer fills blank ones, which would
             # undo a command they cleared on purpose, so their file is put back.
             commands = target / coding.LOOP_DIR / "commands.json"
@@ -502,6 +510,41 @@ def _refresh_installed_features(
             _reinstall_keeping_copies(target, places, reinstall, written=written, refresh_stats=refresh_stats)
         except Exception as exc:  # one broken feature must not stop the rest of Update
             warnings.append(f"{name} was not updated: {exc}")
+
+
+def _add_missing_loops(
+    target: Path,
+    *,
+    written: list[str],
+    warnings: list[str],
+    refresh_stats: dict | None,
+) -> None:
+    """Set up the loops Controls offers that this project never had (controls-cards R2).
+
+    Update only. Bug hunt is installed by its own step. A loop's `.hive` folder stays
+    behind when someone removes the loop, so a project with that folder is left alone.
+    """
+    from hive_planner import agnostic_loop as agnostic
+    from hive_planner import bug_hunt_light
+    from hive_planner import implementation_loop as coding
+
+    missing: list[tuple[str, Callable[[], list[str]]]] = []
+    if not any((target / p).exists() for p in (coding.LOOP_DIR, coding.COMMAND_PATH, coding.RULE_PATH)):
+        missing.append(("Code Spec", lambda: coding.install_implementation_loop(target, coding.PACK_1)))
+    if not any((target / p).exists() for p in (agnostic.LOOP_DIR, agnostic.COMMAND_PATH)):
+        missing.append(("Agnostic loop", lambda: agnostic.install_agnostic_loop(target)))
+    if not any((target / p).exists() for p in (bug_hunt_light.RUN_PATH.parent, bug_hunt_light.RULE_PATH)):
+        missing.append(("Bug hunt light", lambda: bug_hunt_light.install(target)))
+    for name, install in missing:
+        try:
+            for rel in install():
+                if rel not in written:
+                    written.append(rel)
+        except Exception as exc:  # one broken loop must not stop the rest of Update
+            warnings.append(f"{name} was not set up: {exc}")
+            continue
+        if refresh_stats is not None:
+            refresh_stats.setdefault("added_loops", []).append(name)
 
 
 def _note_refresh_unchanged(stats: dict | None) -> None:
@@ -613,6 +656,248 @@ _PROJECT_SEED_FILES = (
     "docs/specs/example-feature/tasks.md",
     "docs/proposals/candidates-template.md",
 )
+
+
+# A whole line every shipped version of each placeholder file has carried, under an "example-feature" title.
+# Without both, the file is the user's own.
+_PLACEHOLDER_LINES = {
+    "docs/delta/20_micro/example-feature.md": "Example feature — replace with your first real feature.",
+    "docs/specs/example-feature/spec.md": "Replace this spec with the first real feature for your project.",
+    "docs/specs/example-feature/plan.md": "Describe technical approach after spec review.",
+    "docs/specs/example-feature/tasks.md": "Rename `example-feature` to your feature id",
+}
+
+
+def _is_placeholder(rel: str, text: str) -> bool:
+    """True while the file keeps its "example-feature" title and marker line; a quoted line does not count."""
+    from hive_planner.spec_drift import _unfenced_lines
+
+    lines = [re.sub(r"^- \[[ xX]\] ", "", line.strip()) for _, line in _unfenced_lines(text)]
+    titled = any(line.startswith("# ") and line.endswith(": example-feature") for line in lines)
+    return titled and _PLACEHOLDER_LINES[rel] in lines
+
+
+def _completed_placeholder(rel: str, text: str) -> str:
+    """``text`` plus what the health check needs and an older placeholder did not have."""
+    from hive_planner import rosetta_nav, spec_drift
+    from hive_planner.cartridge_promote import _tasks_wiring_audit_block
+
+    name = rel.rsplit("/", 1)[1]
+    block = {
+        "example-feature.md": rosetta_nav.delta_micro_navigation_block,
+        "spec.md": rosetta_nav.spec_navigation_block,
+        "plan.md": rosetta_nav.plan_navigation_block,
+        "tasks.md": rosetta_nav.tasks_navigation_block,
+    }[name]("example-feature")
+    # Front matter has to stay the first thing in the file, so the block goes after it.
+    found = re.match(r"---\n.*?\n---\n", text, re.DOTALL)
+    front = found.group(0) if found else ""
+    completed = front + rosetta_nav.inject_after_header(text[len(front) :], block)
+    if name == "spec.md":
+        required = (spec_drift._USER_SCENARIOS_HEADING, spec_drift._SUCCESS_HEADING, spec_drift._ASSUMPTIONS_HEADING)
+        absent = [heading for heading in required if spec_drift._section_body(completed, heading) is None]
+        parts = [f"## {part}".strip() for part in _example_spec().split("\n## ")[1:]]
+        added = [part for part in parts if any(heading.match(part) for heading in absent)]
+        if added:
+            appended = "\n\n".join([completed.rstrip(), *added]) + "\n"
+            # Text appended after an unclosed code block is inside it: the check would not see it, and
+            # every Update would append it again.
+            if all(spec_drift._section_body(appended, heading) is not None for heading in absent):
+                completed = appended
+    if name == "tasks.md" and not spec_drift._tasks_have_wiring_audit_heading(completed):
+        appended = completed.rstrip() + "\n\n" + _tasks_wiring_audit_block()
+        if spec_drift._tasks_have_wiring_audit_heading(appended):
+            completed = appended
+    return completed
+
+
+def _complete_placeholder_files(target: Path, *, written: list[str], refresh_stats: dict | None) -> None:
+    """Bring untouched example-feature files up to what the health check needs (unified-handoff-v2 R9)."""
+    from hive_planner.text_files import lf_newlines, read_text_strict, write_text_like
+    from hive_planner.vendor_sync import keep_replaced_file
+
+    for rel in _PLACEHOLDER_LINES:
+        path = target / rel
+        try:
+            if not path.resolve().is_relative_to(target.resolve()):
+                continue  # a linked folder: the file belongs somewhere else
+            text = lf_newlines(read_text_strict(path))
+        except (OSError, UnicodeError, RuntimeError):
+            continue
+        if not _is_placeholder(rel, text):
+            continue
+        completed = _completed_placeholder(rel, text)
+        if completed == text:
+            continue
+        previous = path.read_bytes()
+        keep_replaced_file(target, path, refresh_stats)
+        write_text_like(path, completed, previous)
+        written.append(rel)
+        if refresh_stats is not None and rel in refresh_stats.get("kept", []):
+            refresh_stats["kept"].remove(rel)
+
+
+def lane_stub_files(feature: str) -> dict[str, str]:
+    """Empty spec, plan, tasks and delta brief for a lane that AGENTS.md lists but that has no files yet.
+
+    No BOOTSTRAP_BANNER: promote would then replace a stub the user had edited. It replaces an untouched one.
+    The spec has no user story or success criterion, so the spec-create gate still reports it as unwritten.
+    """
+    from hive_planner import rosetta_nav
+    from hive_planner.cartridge_promote import _tasks_wiring_audit_block
+
+    spec = f"docs/specs/{feature}/spec.md"
+    plan = f"docs/specs/{feature}/plan.md"
+    tasks = f"docs/specs/{feature}/tasks.md"
+    delta = f"docs/delta/20_micro/{feature}.md"
+    return {
+        spec: f"""# Spec: {feature}
+
+**Hook:** `spec.flow`  
+**Status:** draft  
+**Delta:** [{feature}.md](<../../delta/20_micro/{feature}.md>)
+
+{rosetta_nav.spec_navigation_block(feature)}
+
+## What
+
+Not written yet.
+
+## Requirements
+
+Not written yet.
+""",
+        plan: f"""# Plan: {feature}
+
+**Hook:** `spec.flow`  
+**Spec:** [spec.md](./spec.md)
+
+{rosetta_nav.plan_navigation_block(feature)}
+
+## Approach
+
+Not written yet.
+""",
+        tasks: f"""# Tasks: {feature}
+
+**Hook:** `spec.flow`
+
+{rosetta_nav.tasks_navigation_block(feature)}
+
+No tasks yet. Write spec.md and plan.md first.
+
+{_tasks_wiring_audit_block().rstrip()}
+""",
+        delta: f"""# Delta: {feature}
+
+**Hook:** `spec.flow`
+
+{rosetta_nav.delta_micro_navigation_block(feature)}
+
+## Scope
+
+Not written yet.
+""",
+    }
+
+
+LANE_FILES_SKIPPED = "Active feature files not created: "
+
+
+def ensure_lane_files(target: Path, feature: str, *, written: list[str], warnings: list[str]) -> None:
+    """Create whichever of a listed lane's spec, plan, tasks and delta brief are missing.
+
+    Existing files are never touched. The example feature has its own scaffold templates.
+    """
+    from hive_planner.spec_drift import BOOTSTRAP_DEFAULT_FEATURE
+
+    if feature == BOOTSTRAP_DEFAULT_FEATURE:
+        return
+    try:
+        validate_feature_id(feature)
+    except ValueError as exc:
+        warnings.append(f"{LANE_FILES_SKIPPED}{exc}")
+        return
+    for rel, content in lane_stub_files(feature).items():
+        path = target / rel
+        if path.is_file():
+            continue
+        if path.exists():
+            warnings.append(f"{LANE_FILES_SKIPPED}{rel} is a folder, not a file")
+            continue
+        if not path.resolve().is_relative_to(target.resolve()):
+            warnings.append(f"{LANE_FILES_SKIPPED}{rel} is in a folder that links outside the project")
+            continue
+        _write_text(target, rel, content, force=False, written=written)
+
+
+def create_missing_handoff_files(source_paths: RepoPaths, target: Path) -> tuple[list[str], list[str]]:
+    """Create, without being asked, files the handoff check reports that do not exist. Nothing is replaced.
+
+    Only for projects Hive Planner set up with unified handoff. A file that exists but is stale or edited
+    is left for Update. Contents come from a throwaway fresh project, so every file the check can ask
+    for has a source without a second list to keep.
+    """
+    from hive_planner.agent_handoff import (
+        AGENT_HANDOFF_UNIFIED,
+        _is_hive_planner_source,
+        resolve_agent_handoff_mode,
+        validate_unified_handoff,
+    )
+    from hive_planner.cl_runtime import resolve_cl_runtime
+    from hive_planner.project_profile import read_project_profile
+    from hive_planner.vendor_sync import OVERLAY_REV_FILE
+
+    written: list[str] = []
+    warnings: list[str] = []
+    target = target.resolve()
+    if (
+        _is_hive_planner_source(target)
+        or not is_repo_root(target)
+        or read_project_profile(target) is None
+        or resolve_agent_handoff_mode(target) != AGENT_HANDOFF_UNIFIED
+    ):
+        return written, warnings
+    _ensure_active_feature_files(target, written=written, warnings=warnings)
+    missing = [
+        rel
+        for rel in validate_unified_handoff(target).missing
+        if not (target / rel).exists()
+        # A lost revision marker in an installed overlay means "stale"; writing one would hide that.
+        and not (rel.endswith("/" + OVERLAY_REV_FILE) and (target / rel).parent.is_dir())
+    ]
+    if not missing:
+        return written, warnings
+    with tempfile.TemporaryDirectory() as scratch:
+        fresh = Path(scratch) / "project"
+        init_project(source_paths, fresh, cl_runtime=resolve_cl_runtime(target))
+        for rel in missing:
+            source, dest = fresh / rel, target / rel
+            if not source.is_file():
+                continue
+            if not dest.resolve().is_relative_to(target):
+                warnings.append(f"{rel} not created: its folder links outside the project")
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, dest)
+            written.append(rel)
+    return written, warnings
+
+
+def _ensure_active_feature_files(target: Path, *, written: list[str], warnings: list[str]) -> None:
+    """Create the files the handoff check asks for when the active lane is not the example feature.
+
+    The check follows the first lane in AGENTS.md, so without this "Add missing files" could never finish.
+    Existing files are never touched.
+    """
+    from hive_planner.spec_drift import parse_active_feature
+
+    try:
+        feature = parse_active_feature(RepoPaths(root=target))
+    except (OSError, UnicodeError):
+        return  # The handoff check reads AGENTS.md too and reports what it finds.
+    if feature:
+        ensure_lane_files(target, feature, written=written, warnings=warnings)
 
 
 def _start_here(project_name: str) -> str:
@@ -1426,6 +1711,8 @@ def _write_bootstrap_tree(
 
     _install_bug_hunt_artifacts(target, force=force, written=written, warnings=warnings)
     _ensure_footnote_in_agents_md(target, written=written, warnings=warnings)
+    if spec_kit and continual_learning:
+        _ensure_active_feature_files(target, written=written, warnings=warnings)
 
 
 def deploy_agent_handoff_scaffold(
@@ -1467,6 +1754,8 @@ def deploy_agent_handoff_scaffold(
             preserve_if_present=refresh_changed and rel in _PROJECT_SEED_FILES,
             refresh_stats=refresh_stats,
         )
+    if refresh_changed and not force:
+        _complete_placeholder_files(target, written=written, refresh_stats=refresh_stats)
     kit = _starter_kit_dir(source_paths.root)
     _copy_file(
         kit / "spec-kit-agent-integration.md",
@@ -1572,10 +1861,12 @@ def deploy_agent_handoff_scaffold(
     )
     if refresh_changed:
         _refresh_installed_features(target, written=written, warnings=warnings, refresh_stats=refresh_stats)
+        _add_missing_loops(target, written=written, warnings=warnings, refresh_stats=refresh_stats)
     _ensure_footnote_in_agents_md(
         target,
         written=written,
         warnings=warnings,
         refresh_stats=refresh_stats if refresh_changed else None,
     )
+    _ensure_active_feature_files(target, written=written, warnings=warnings)
     return sorted(set(written)), warnings

@@ -17,6 +17,7 @@ from hive_planner.launcher.mcp_servers import (
 from hive_planner.launcher.service import peek_hive_planner_mcp, run_set_hive_planner_mcp
 from hive_planner.mcp_server import (
     SERVER_NAME,
+    TOOLS,
     _HANDLERS,
     _http_probe_url,
     call_tool,
@@ -752,3 +753,45 @@ def test_known_tool_crash_is_payload_not_jsonrpc_internal(monkeypatch: pytest.Mo
     payload = json.loads(reply["result"]["content"][0]["text"])
     assert payload["ok"] is False
     assert "probe crash" in payload["error"]
+
+
+def test_agent_invoke_passes_ui_arguments_to_the_launcher(tmp_path: Path, monkeypatch) -> None:
+    seen: dict = {}
+
+    def fake(root, **kwargs):
+        seen.update(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr("hive_planner.launcher.agent_control.call_live_launcher", fake)
+    call_tool("hive_agent_invoke", {"root": str(tmp_path), "action": "ui.diag",
+                                    "arguments": {"name": "controls", "deep": True}})
+    assert seen == {"action": "ui.diag", "arguments": {"name": "controls", "deep": True}}
+    schema = next(t for t in TOOLS if t["name"] == "hive_agent_invoke")
+    assert "ui.diag" in schema["description"] and "arguments" in schema["inputSchema"]["properties"]
+
+
+def test_ui_diag_control_and_emergency_tools_reach_the_launcher(tmp_path: Path, monkeypatch) -> None:
+    seen: list = []
+
+    def fake(root, **kwargs):
+        seen.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr("hive_planner.launcher.agent_control.call_live_launcher", fake)
+    names = list_tool_names()
+    assert {"hive_ui_diag", "hive_ui_control", "hive_emergency"} <= set(names)
+    base = {"root": str(tmp_path)}
+    call_tool("hive_ui_diag", {**base, "name": "controls.blocks", "deep": True})
+    call_tool("hive_ui_control", base)
+    call_tool("hive_ui_control", {**base, "name": "controls.unstick", "confirm": True})
+    call_tool("hive_ui_control", {**base, "mode": "safe"})
+    call_tool("hive_ui_control", {**base, "log": True})
+    call_tool("hive_emergency", {**base, "timeout": 1})
+    assert [(s["action"], s["arguments"]) for s in seen] == [
+        ("ui.diag", {"deep": True, "name": "controls.blocks"}),
+        ("ctl.list", {}),
+        ("ctl.run", {"name": "controls.unstick", "arguments": {}, "confirm": True}),
+        ("ctl.mode", {"mode": "safe", "confirm": False}),
+        ("ctl.log", {}),
+        ("diag.emergency", {"timeout": 1}),
+    ]

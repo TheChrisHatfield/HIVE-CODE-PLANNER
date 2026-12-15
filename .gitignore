@@ -61,6 +61,7 @@ models/personaplex/
 .hive/voice-bot/live-write-check.txt
 .hive/voice-bot/live-write-run.json
 .hive/voice-bot/config.json
+.hive/voice-bot/runtime.json
 .hive/voice-bot/profile-a/
 extensions/hive-voice-bot/test/edh/fixture/.hive/voice-bot/bridge-token
 extensions/hive-voice-bot/test/edh/fixture/.hive/voice-bot/bridge.json
@@ -82,3 +83,4 @@ context-library/indexes/
 context-library/normalized/markdown/*.md
 context-library/normalized/metadata/*.json
 cartridge/source-context.md
+.hive/bug-hunt/owner.json

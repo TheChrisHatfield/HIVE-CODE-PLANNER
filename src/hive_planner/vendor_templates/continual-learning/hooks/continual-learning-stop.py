@@ -23,7 +23,10 @@ TRIAL_DEFAULT_MIN_MINUTES = 15
 TRIAL_DEFAULT_DURATION_MINUTES = 24 * 60
 
 NOTICE_TITLE = "HIVE Planner"
-NOTICE_BODY = "Automated: continual learning is updating this repo's memory."
+NOTICE_BODY = (
+    "Memory check due. AGENTS.md has not been updated.\n"
+    "To update it, run /continual-learning in this repo's chat."
+)
 
 
 def _parse_positive_int(value: str | None, fallback: int) -> int:

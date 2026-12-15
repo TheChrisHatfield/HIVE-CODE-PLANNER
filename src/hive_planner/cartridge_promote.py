@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from hive_planner.bootstrap import BOOTSTRAP_BANNER
+from hive_planner.bootstrap import BOOTSTRAP_BANNER, lane_stub_files
 from hive_planner.config import RepoPaths, validate_feature_id
 from hive_planner.delta_emit import (
     AUTO_SYNC_PREFIX,
@@ -198,6 +198,13 @@ def _target_writable(path: Path, *, force: bool) -> tuple[bool, str]:
         return True, "bootstrap placeholder"
     if "Replace this spec with the first real feature" in content:
         return True, "bootstrap placeholder"
+    # spec/plan/tasks are named by their folder, the delta brief by its file.
+    feature = path.parent.name if path.name in {"spec.md", "plan.md", "tasks.md"} else path.stem
+    if any(
+        path.as_posix().endswith("/" + rel) and content.replace("\r\n", "\n") == stub
+        for rel, stub in lane_stub_files(feature).items()
+    ):
+        return True, "untouched lane stub"
     first = _first_content_line(content)
     if first.startswith(MANUAL_MARKER):
         return False, "manual target (use --force to overwrite)"

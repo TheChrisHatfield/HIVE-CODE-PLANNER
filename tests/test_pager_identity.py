@@ -51,10 +51,16 @@ def test_join_with_no_name_uses_the_agent_id(tmp_path: Path):
     assert result["slot"] == result["id"] == pager.agent_id("s1")
 
 
-def test_an_id_that_is_another_slots_name_is_refused(tmp_path: Path):
+def test_an_id_that_is_another_slots_alias_is_refused(tmp_path: Path):
     ident = pager.agent_id("s1")
     with pytest.raises(pager.PagerError, match="already used"):
-        pager.parse_config({"slots": {"qa": {"session": "s1"}, ident: {}}})
+        pager.parse_config({"slots": {"qa": {"session": "s1"}, "lead": {"aliases": [ident]}}})
+
+
+def test_a_slot_named_by_the_id_keeps_its_name(tmp_path: Path):
+    ident = pager.agent_id("s1")
+    config = pager.parse_config({"slots": {"qa": {"session": "s1"}, ident: {}}})  # R130: no lock-out
+    assert pager.resolve_slot(config, ident) == ident
 
 
 def test_whoami_and_roster(tmp_path: Path):

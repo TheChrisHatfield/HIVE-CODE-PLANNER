@@ -1,8 +1,8 @@
-"""Bundled ChatGPT Share to Markdown extension: package, install, and browser setup.
+"""Bundled Hive Chat Capture extension: package, install, and browser setup.
 
 Browsers cannot add an unpacked extension silently. This module copies the bundled
-extension to a stable folder, finds installed Chromium browsers, and opens the chosen
-one on its extensions page. The user still clicks Developer mode → Load unpacked once.
+extension to a stable folder, finds installed Chromium browsers, and starts the chosen
+one. The user opens the extensions page, then clicks Developer mode → Load unpacked once.
 """
 
 from __future__ import annotations
@@ -12,17 +12,37 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import NamedTuple
 
-EXTENSION_DIR_NAME = "chatgpt-share-to-markdown"
+EXTENSION_DIR_NAME = "hive-chat-capture"
+KEEP_OPEN_NOTE = "Keep Hive open while you capture."
+# Chrome's own notice for an extension that came from a file. Seen on Chrome for Windows.
+CRX_WARNING = "Chrome marks an extension installed from a file as not listed in the Chrome Web Store and may turn it off."
 MANIFEST_NAME = "manifest.json"
 STABLE_SUBDIR = Path("HivePlanner") / "browser-extension"
 
 
 class BrowserExtError(Exception):
     """Bundled extension missing, install target invalid, or browser set-up failed."""
+
+
+class InstallGuide(NamedTuple):
+    """What to tell the user once Hive's part of an install is done.
+
+    ``done`` says what Hive just did. ``steps`` are what the user does next, in order, one
+    action each. ``notes`` are conditions and warnings; they are not steps and are not numbered.
+    """
+
+    done: str
+    steps: tuple[str, ...]
+    notes: tuple[str, ...] = ()
+
+    def lines(self) -> list[str]:
+        """The guide as plain lines with numbered steps, for a terminal."""
+        return [self.done, *(f"{n}. {step}" for n, step in enumerate(self.steps, 1)), *self.notes]
 
 
 class Browser(NamedTuple):
@@ -76,6 +96,95 @@ def package_extension(out_zip: Path, ext_dir: Path | None = None) -> Path:
     return out_zip
 
 
+def pack_extension_as_crx(
+    dest_folder: Path,
+    ext_dir: Path | None = None,
+    detected: dict[str, Path | None] | None = None,
+) -> tuple[Path, InstallGuide]:
+    """Pack the extension as a signed .crx file in ``dest_folder``.
+
+    Uses a Chromium browser's own ``--pack-extension`` command-line switch: a one-shot
+    build action that reads a folder and writes a .crx next to it, then exits. It does not
+    open the browser's UI or touch the user's real profile (it runs against a throwaway
+    profile directory made for this call only).
+
+    The result is a file meant to be dragged onto that browser's own extensions page, with
+    Developer mode on; the browser's own drop handling and "Add extension" confirmation
+    finish the install. Some Chrome channels refuse a .crx that is not from the Chrome Web
+    Store ("not added by the Chrome Web Store" / disabled on restart); when that happens,
+    unpacked install (``set_up_for_browser``) is the reliable fallback.
+
+    A signing key is kept at ``<dest>/HivePlanner/browser-extension/hive-chat-capture.pem``
+    (generated on first use) so a later re-pack, e.g. after an update, keeps the same
+    extension id instead of installing as a second, separate copy.
+    """
+    root = (ext_dir or bundled_extension_dir()).resolve()
+    browsers = detected if detected is not None else detect_browsers()
+    exe = None
+    for key in ("chrome", "edge", "brave", "opera", "vivaldi"):
+        candidate = browsers.get(key)
+        if candidate:
+            exe = candidate
+            break
+    if exe is None:
+        raise BrowserExtError("No installed Chromium browser was found to pack the extension.")
+
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home())
+    key_path = Path(base) / STABLE_SUBDIR / f"{EXTENSION_DIR_NAME}.pem"
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+
+    dest_folder = Path(dest_folder).resolve()
+    dest_folder.mkdir(parents=True, exist_ok=True)
+
+    version = read_manifest(root).get("version", "0")
+    staging = Path(tempfile.mkdtemp(prefix="hive-crx-"))
+    try:
+        source = staging / EXTENSION_DIR_NAME
+        shutil.copytree(root, source)
+        from hive_planner.chat_capture import write_extension_config
+
+        write_extension_config(source)
+
+        pack_args = [
+            str(exe),
+            f"--user-data-dir={staging / 'profile'}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            f"--pack-extension={source}",
+            "--no-message-box",
+        ]
+        if key_path.is_file():
+            pack_args.append(f"--pack-extension-key={key_path}")
+        try:
+            result = subprocess.run(pack_args, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise BrowserExtError(f"Could not run the browser's packer: {exc}") from exc
+
+        crx_out = source.with_suffix(".crx")
+        pem_out = source.with_suffix(".pem")
+        if not crx_out.is_file():
+            detail = (result.stderr or result.stdout or "no output").strip() or f"exit code {result.returncode}"
+            raise BrowserExtError(f"Packing the extension failed: {detail}")
+        if not key_path.is_file() and pem_out.is_file():
+            shutil.move(str(pem_out), str(key_path))  # kept, so a later re-pack has the same id
+
+        dest_crx = dest_folder / f"hive-chat-capture-v{version}.crx"
+        shutil.copy2(crx_out, dest_crx)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+    guide = InstallGuide(
+        done=f"Saved {dest_crx.name} in {dest_crx.parent}.",
+        steps=(
+            "In your browser's address bar, type the extensions address (chrome://extensions, edge://extensions) and press Enter.",
+            "Turn on Developer mode. It is a switch on that page.",
+            "Drag the file onto the page. If the browser asks, click Add extension.",
+        ),
+        notes=(f"{CRX_WARNING} If that happens, remove it and use Install instead.", KEEP_OPEN_NOTE),
+    )
+    return dest_crx, guide
+
+
 def _manifest_name(folder: Path) -> str | None:
     try:
         data = json.loads((folder / MANIFEST_NAME).read_text(encoding="utf-8"))
@@ -108,6 +217,10 @@ def install_extension(target: Path, ext_dir: Path | None = None) -> Path:
         backup = dest.with_name(dest.name + ".previous")
         shutil.rmtree(staging, ignore_errors=True)
         shutil.copytree(root, staging)
+        # Pair the copy with this Hive install (port and token), so the user types nothing.
+        from hive_planner.chat_capture import write_extension_config
+
+        write_extension_config(staging)
         # Move the old copy aside by renaming it, not by deleting it: Windows refuses a rename of a
         # folder that is in use, and a delete that fails part-way would leave the old copy broken.
         shutil.rmtree(backup, ignore_errors=True)
@@ -182,11 +295,11 @@ def detect_browsers() -> dict[str, Path | None]:
     return {key: find_browser_exe(browser) for key, browser in BROWSERS.items()}
 
 
-def set_up_for_browser(key: str, detected: dict[str, Path | None] | None = None) -> tuple[Path, list[str]]:
-    """Copy the extension, open the browser on its extensions page, and open the folder.
+def set_up_for_browser(key: str, detected: dict[str, Path | None] | None = None) -> tuple[Path, InstallGuide]:
+    """Copy and pair the extension, then start the browser.
 
-    Returns the extension folder and the steps the user should see. Browsers cannot be
-    made to load the extension silently, so the last step stays with the user.
+    Returns the extension folder and the guide the user should see. Browsers cannot be
+    made to load the extension silently, so the steps in the guide stay with the user.
     """
     browser = BROWSERS.get(key)
     if browser is None:
@@ -199,18 +312,28 @@ def set_up_for_browser(key: str, detected: dict[str, Path | None] | None = None)
 
     base = os.environ.get("LOCALAPPDATA") or str(Path.home())
     folder = install_extension(Path(base) / STABLE_SUBDIR / EXTENSION_DIR_NAME)
-    steps = [f"Copied the extension to {folder}."]
     try:
         subprocess.Popen([str(exe), browser.page])
     except OSError as exc:
         raise BrowserExtError(f"Could not start {browser.name}: {exc}") from exc
-    steps.append(f"Opened {browser.name} on {browser.page}.")
-    if sys.platform == "win32":
-        try:
-            os.startfile(str(folder))  # type: ignore[attr-defined]
-            steps.append("Opened the extension folder in File Explorer.")
-        except OSError:
-            pass
-    steps.append("In the browser: turn on Developer mode, click Load unpacked, and choose that folder.")
-    steps.append("If the extension was already loaded before, click Reload on its card instead.")
-    return folder, steps
+    # Chrome, Edge and Opera replace a chrome:// style address given on their command line with a
+    # new-tab page (checked on current versions), so the user enters it. Only the browser starts here.
+    # No File Explorer window is opened: it would cover the browser the user needs next, and the
+    # folder is chosen by pasting its path into the browser's own folder window.
+    guide = InstallGuide(
+        done=(
+            f"Extension v{read_manifest(folder).get('version')} is on this computer and paired with this Hive. "
+            f"{browser.name} is starting."
+        ),
+        steps=(
+            f"In {browser.name}'s address bar, type or paste {browser.page} and press Enter.",
+            "Turn on Developer mode. It is a switch on that page.",
+            "Copy the folder path shown below.",
+            "Click Load unpacked. Paste the path into the folder window and click Select Folder.",
+        ),
+        notes=(
+            "Loaded it before? Click Reload on its card instead.",
+            KEEP_OPEN_NOTE,
+        ),
+    )
+    return folder, guide

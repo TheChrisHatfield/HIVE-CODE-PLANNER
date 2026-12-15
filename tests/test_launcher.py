@@ -104,7 +104,6 @@ from hive_planner.launcher.service import (
     run_project_implementation_loop_check,
     run_project_implementation_loop_commit,
     run_project_implementation_loop_handoff,
-    run_project_implementation_loop_install,
     run_project_implementation_loop_start,
     run_project_implementation_loop_status,
     run_project_ci_check,
@@ -1231,7 +1230,7 @@ def test_run_cartridge_load_sources_fails_when_staged_files_not_indexed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Prefer only indexed staged files; fail when ingest indexes none of them."""
-    from hive_planner.indexer import ChunkIndex, DocumentIndex
+    from hive_planner.indexer import DocumentIndex
 
     project = _minimal_hive_project(tmp_path / "proj")
     source = tmp_path / "notes.md"
@@ -1316,7 +1315,6 @@ def test_cartridge_load_mark_draft_default_sources_only() -> None:
 
 def test_sources_mark_draft_only_when_promote_enabled() -> None:
     """mark_emitted_draft must not run when promote is off (launcher passes False)."""
-    from hive_planner.launcher.service import run_cartridge_load_sources
 
     # Logic mirror: launcher sets mark only when sources + will_promote.
     will_promote = False
@@ -1851,141 +1849,15 @@ def test_app_registers_controls_tab() -> None:
     assert 'notebook.add(controls, text="Controls")' in text
     assert "def _build_controls_tab" in text
     assert "def _on_open_loop_controls" in text
-    assert "def _on_controls_run" in text
     assert '"Loop controls"' in text or '"loop_controls"' in text
     assert '"CodeSpec"' in text or '"codespec"' in text
     assert "def _on_open_codespec" in text
-    assert "def _on_codespec_install_active_cursor" in text
-    assert '"Install CodeSpec"' in text
     assert "def _build_home_action_groups" in text
     assert "Arrange groups" in text
     assert '"Loop status"' not in text.split("def _build_home_tab", 1)[-1].split("def _build_controls_tab", 1)[0]
     open_fn = text.split("def _on_open_loop_controls", 1)[-1].split("    def ", 1)[0]
     assert '== "Controls"' in open_fn
     assert "notebook.select(1)" not in open_fn
-
-
-def test_controls_execute_tab_sits_on_loop_header() -> None:
-    from hive_planner.launcher.chat_target import execute_controls, outcome_text
-
-    source = Path(__file__).resolve().parents[1] / "src" / "hive_planner" / "launcher" / "app.py"
-    text = source.read_text(encoding="utf-8")
-    mount = text.split("def _mount_controls_instance", 1)[1].split("\n    def ", 1)[0]
-    actions_at = mount.index("actions = tk.Frame")
-    assert mount.index("tab_row = tk.Frame") < actions_at
-    assert mount.index("loop_row = tk.Frame") < mount.index("tab_row = tk.Frame")
-    assert mount.index('text="Chat"') < actions_at
-    assert mount.index('text="Command"') < mount.index('text="Chat"')
-    tab_pack = mount[mount.index("tab_box = ttk.Combobox") : actions_at]
-    assert "expand=True" in tab_pack
-    assert 'state="readonly"' in tab_pack
-    assert mount.index('"Execute"') > actions_at
-    handler = text.split("def _on_controls_execute", 1)[1].split("\n    def ", 1)[0]
-    assert "execute_controls" in handler
-    assert "state.vscdb" not in handler
-    assert "TclError" in handler
-    assert "_alias_primary_controls_instance" not in handler
-
-    class Fake:
-        def __init__(self) -> None:
-            self.calls: list[tuple[str, str]] = []
-
-        def deliver(self, name: str, repo: Path, phrase: str) -> str:
-            self.calls.append((name, phrase))
-            return "not_found"
-
-    fake = Fake()
-    repo = Path("repo")
-    assert execute_controls("Bug hunt", "", repo, fake) == "not_found"
-    assert execute_controls("CodeSpec", "Hive face", repo, fake) == "not_found"
-    assert fake.calls == [("", "bug hunt"), ("Hive face", "code spec")]
-    assert outcome_text("not_found") == "not found"
-    assert outcome_text("already_generating") != outcome_text("sent")
-
-
-def test_loop_install_failures_update_controls_last() -> None:
-    source = Path(__file__).resolve().parents[1] / "src" / "hive_planner" / "launcher" / "app.py"
-    text = source.read_text(encoding="utf-8")
-    assert "def _controls_action_failed" in text
-    helper = text.split("def _controls_action_failed", 1)[-1].split("    def ", 1)[0]
-    assert "_write_block_last" in helper
-    for name in (
-        "_bug_hunt_install_done",
-        "_agnostic_loop_install_done",
-        "_implementation_loop_install_done",
-    ):
-        body = text.split(f"def {name}", 1)[-1].split("    def ", 1)[0]
-        assert "_controls_action_failed" in body
-
-
-def test_resolved_loop_command_rejects_pairs_from_another_loop() -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    assert HivePlannerApp.resolved_loop_command("Bug hunt", "Check install") == (
-        "Bug hunt",
-        "Check install",
-    )
-    assert HivePlannerApp.resolved_loop_command("Bug hunt", "Status") is None
-    assert HivePlannerApp.resolved_loop_command("Agnostic loop", "Commit") is None
-    assert HivePlannerApp.resolved_loop_command("CodeSpec", "Choose") is None
-    assert HivePlannerApp.resolved_loop_command("Implementation loop", "Check") is None
-    assert HivePlannerApp.resolved_loop_command("CodeSpec", "Check") == (
-        "CodeSpec",
-        "Check",
-    )
-    assert HivePlannerApp.controls_settings_for_loop("Bug hunt") == ("fix_ceiling", "pause_seconds")
-    assert "reward" not in HivePlannerApp.controls_settings_for_loop("CodeSpec")
-    assert "role" not in HivePlannerApp.controls_settings_for_loop("CodeSpec")
-    assert "pack" in HivePlannerApp.controls_settings_for_loop("CodeSpec")
-    assert "fix_ceiling" not in HivePlannerApp.controls_settings_for_loop("Agnostic loop")
-    assert "sims" in HivePlannerApp.controls_settings_for_loop("Agnostic loop")
-    assert HivePlannerApp.can_remove_controls_instance(1) is False
-    assert HivePlannerApp.can_remove_controls_instance(2) is True
-    assert HivePlannerApp.codespec_block_needed([]) is False
-    assert HivePlannerApp.codespec_block_needed(["CodeSpec"]) is False
-    assert HivePlannerApp.codespec_block_needed(["Bug hunt"]) is True
-    for loop, commands in HivePlannerApp.LOOP_CONTROL_COMMANDS.items():
-        for command in commands:
-            assert HivePlannerApp.resolved_loop_command(loop, command) == (loop, command)
-    assert HivePlannerApp.normalize_controls_loop("code spec") == "CodeSpec"
-    assert HivePlannerApp.normalize_controls_loop("CODESPEC") == "CodeSpec"
-    assert HivePlannerApp.normalize_controls_loop("CodeSpec") == "CodeSpec"
-    assert HivePlannerApp.normalize_controls_loop("bug hunt") == "Bug hunt"
-    assert HivePlannerApp.normalize_controls_loop("hive loop kit") == "Agnostic loop"
-    assert HivePlannerApp.normalize_controls_loop("agnostic loop") == "Agnostic loop"
-
-
-def test_codespec_install_target_leaves_another_loop_in_place() -> None:
-    """Install CodeSpec must not turn a Bug hunt block into CodeSpec."""
-    from hive_planner.launcher.app import HivePlannerApp
-
-    class _Var:
-        def __init__(self, value: str) -> None:
-            self.value = value
-
-        def get(self) -> str:
-            return self.value
-
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    bug = {"loop": _Var("Bug hunt")}
-    codespec = {"loop": _Var("CodeSpec")}
-    app._controls_instances = [bug]
-    assert app._codespec_controls_instance() is None
-    app._controls_instances = [bug, codespec]
-    assert app._codespec_controls_instance() is codespec
-    app._controls_instances = [codespec]
-    assert app._codespec_controls_instance() is codespec
-
-
-def test_codespec_install_button_runs_enable_through_block_run() -> None:
-    source = Path(__file__).resolve().parents[1] / "src" / "hive_planner" / "launcher" / "app.py"
-    text = source.read_text(encoding="utf-8")
-    body = text.split("def _on_codespec_install_active_cursor", 1)[-1].split("    def ", 1)[0]
-    assert "_prepare_codespec_block_for_enable" in body
-    assert "_on_controls_instance_run" in body
-    assert "_on_implementation_loop_install" not in body
-    run_body = text.split("def _on_controls_run", 1)[-1].split("    def ", 1)[0]
-    assert '"Enable": lambda: self._on_implementation_loop_install(from_controls=True)' in run_body
 
 
 def test_codespec_step_list_reads_the_workspace_folder(tmp_path: Path) -> None:
@@ -2014,244 +1886,6 @@ def test_codespec_step_list_reads_the_workspace_folder(tmp_path: Path) -> None:
     assert text.startswith("One-pack steps")
     assert "1. Coordinator implements — now" in text
     assert "waiting" in codespec_progress_text(workspace, "4-pack")
-
-
-def test_codespec_failure_marks_only_the_block_that_ran() -> None:
-    """A 4-pack block's reviewer handoff must not stop the 1-pack block."""
-    from hive_planner.launcher.app import HivePlannerApp
-
-    class _Var:
-        def __init__(self, value: str) -> None:
-            self.value = value
-
-        def get(self) -> str:
-            return self.value
-
-        def set(self, value: str) -> None:
-            self.value = value
-
-    class _Label:
-        def pack_forget(self) -> None:
-            return None
-
-        def winfo_ismapped(self) -> int:
-            return 1
-
-        def pack(self, **_kwargs) -> None:
-            return None
-
-    primary = {
-        "loop": _Var("CodeSpec"),
-        "impl_pack": _Var("1-pack"),
-        "steps": _Var(""),
-        "steps_label": _Label(),
-    }
-    second = {
-        "loop": _Var("CodeSpec"),
-        "impl_pack": _Var("4-pack"),
-        "steps": _Var(""),
-        "steps_label": _Label(),
-    }
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.config = type("Config", (), {"active_project": ""})()
-    app.controls_impl_pack = primary["impl_pack"]
-    app._controls_instances = [primary, second]
-    app._controls_result_instance = second
-    app._queue_home_log = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
-    app._set_controls_last = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
-    app._refresh_home_dashboard = lambda **_kwargs: None  # type: ignore[method-assign]
-
-    callback = app._loop_gate_for_current_block()
-    app._controls_result_instance = primary
-    callback({"ok": False, "error": "handoff failed", "action": "handoff", "role": "reviewer"})
-
-    assert "stopped" not in primary["steps"].value
-    assert "One-pack steps" in primary["steps"].value
-
-
-def test_codespec_result_line_stays_on_the_block_that_ran() -> None:
-    """A finished command on the second block must not replace the first block's result line."""
-    from hive_planner.launcher.app import HivePlannerApp
-
-    class _Var:
-        def __init__(self, value: str) -> None:
-            self.value = value
-
-        def get(self) -> str:
-            return self.value
-
-        def set(self, value: str) -> None:
-            self.value = value
-
-    class _Label:
-        def pack_forget(self) -> None:
-            return None
-
-        def winfo_ismapped(self) -> int:
-            return 1
-
-        def pack(self, **_kwargs) -> None:
-            return None
-
-    primary = {
-        "loop": _Var("CodeSpec"),
-        "impl_pack": _Var("1-pack"),
-        "last": _Var("first still waiting"),
-        "steps": _Var(""),
-        "steps_label": _Label(),
-    }
-    second = {
-        "loop": _Var("CodeSpec"),
-        "impl_pack": _Var("4-pack"),
-        "last": _Var(""),
-        "steps": _Var(""),
-        "steps_label": _Label(),
-    }
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.config = type("Config", (), {"active_project": ""})()
-    app.controls_impl_pack = primary["impl_pack"]
-    app.controls_last = primary["last"]
-    app._controls_instances = [primary, second]
-    app._queue_home_log = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
-    app._refresh_home_dashboard = lambda **_kwargs: None  # type: ignore[method-assign]
-    app._set_controls_last = lambda text: primary["last"].set(text)  # type: ignore[method-assign]
-
-    app._log_loop_gate(
-        {"ok": True, "action": "handoff", "role": "reviewer"},
-        second,
-    )
-
-    assert second["last"].value
-    assert primary["last"].value == "first still waiting"
-
-
-def test_bug_hunt_status_line_stays_on_the_block_that_ran() -> None:
-    """A bug-hunt status result from the second block must not replace the first block's line."""
-    from hive_planner.launcher.app import HivePlannerApp
-
-    class _Var:
-        def __init__(self, value: str) -> None:
-            self.value = value
-
-        def get(self) -> str:
-            return self.value
-
-        def set(self, value: str) -> None:
-            self.value = value
-
-    primary = {"last": _Var("first still waiting")}
-    second = {"last": _Var("")}
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.controls_last = primary["last"]
-    app._controls_result_instance = second
-    app._queue_home_log = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
-    app._refresh_home_dashboard = lambda **_kwargs: None  # type: ignore[method-assign]
-
-    callback = app._bind_controls_writer(app._log_controls_result)
-    app._controls_result_instance = primary
-    callback({"ok": True, "installed": True, "action": "bug-hunt-status", "root": r"D:\proj"})
-
-    assert second["last"].value == r"Bug hunt: installed in D:\proj"
-    assert primary["last"].value == "first still waiting"
-
-
-def test_controls_caption_summarizes_each_loop() -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    class _Config:
-        active_project = r"D:\proj"
-
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.config = _Config()
-    text = app._controls_active_caption()
-    assert text.index("Bug hunt —") < text.index("CodeSpec —") < text.index("Agnostic loop —")
-    assert "Looks through the project for bugs and fixes them one at a time." in text
-    assert "Turns a finished spec and its task list into code, checking each step." in text
-    assert "Chooses the next small job from a list of job types, then waits for your result." in text
-    assert text.index("Agnostic loop —") < text.index("Each block is one loop")
-    assert text.endswith(r"D:\proj")
-    for name in HivePlannerApp.LOOP_CONTROL_COMMANDS:
-        assert f"{name} —" in text
-
-
-def test_controls_tooltips_say_what_each_command_does() -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    jargon = ("catalog", "rollout", "lookahead", "coordinator", "round trip", "slice", "repo")
-    for loop, commands in HivePlannerApp.LOOP_CONTROL_COMMANDS.items():
-        tip = HivePlannerApp.controls_loop_tip(loop)
-        assert tip.endswith(".")
-        assert len(tip) < 140
-        for command in commands:
-            text = HivePlannerApp.controls_command_tip(loop, command)
-            assert text.endswith(".")
-            assert len(text) < 160
-            lowered = text.lower()
-            for word in jargon:
-                assert word not in lowered
-    for keys in HivePlannerApp.CONTROLS_LOOP_SETTINGS.values():
-        for key in keys:
-            text = HivePlannerApp.CONTROLS_SETTING_TIPS[key]
-            assert text.endswith(".")
-            assert not text.startswith(("CodeSpec", "Agnostic", "Bug hunt Enable"))
-
-    class _Tip:
-        def __init__(self) -> None:
-            self.text = "old"
-
-    tip = _Tip()
-    HivePlannerApp._set_tooltip_text([tip], "Shows whether bug hunt is already turned on in this project.")
-    assert tip.text.startswith("Shows whether")
-
-
-def test_controls_follow_active_repo_on_soft_refresh() -> None:
-    source = Path(__file__).resolve().parents[1] / "src" / "hive_planner" / "launcher" / "app.py"
-    text = source.read_text(encoding="utf-8")
-    soft = text.split("def _soft_refresh_dashboard", 1)[-1].split("def _show_dashboard", 1)[0]
-    assert "self._sync_controls_for_active()" in soft
-    assert "textvariable=self.controls_active_label" in text
-    sync = text.split("def _sync_controls_for_active", 1)[-1].split("def _sync_controls_command_choices", 1)[0]
-    assert "controls_active_label.set" in sync
-    assert "controls_impl_feature.set" in sync
-    assert "_controls_link_key" in sync
-    assert "controls_last.set" in sync
-
-
-def test_sync_controls_clears_last_line_when_active_repo_changes() -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    class _Var:
-        def __init__(self, value: str = "") -> None:
-            self._value = value
-
-        def set(self, value: str) -> None:
-            self._value = value
-
-        def get(self) -> str:
-            return self._value
-
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.controls_active_label = _Var()
-    app.controls_last = _Var("Starting implementation loop…")
-    app.controls_impl_feature = _Var("oldfeat")
-    block_last = _Var("CodeSpec: ready=True")
-    execute_outcome = _Var("not found")
-    app._controls_instances = [
-        {"impl_feature": _Var("kept"), "last": block_last, "execute_outcome": execute_outcome}
-    ]
-    app._controls_link_key = "old"
-    app._active_link_key = lambda: "new"  # type: ignore[method-assign]
-    app._active_feature_label = lambda: "newfeat"  # type: ignore[method-assign]
-    app._controls_active_caption = lambda: "caption"  # type: ignore[method-assign]
-    app._sync_controls_for_active()
-    assert app.controls_last.get() == "Pick the active project on Projects, then use these controls."
-    assert app.controls_impl_feature.get() == "newfeat"
-    assert app._controls_instances[0]["impl_feature"].get() == "newfeat"
-    assert block_last.get() == ""
-    assert execute_outcome.get() == ""
-    app.controls_last.set("Running…")
-    app._sync_controls_for_active()
-    assert app.controls_last.get() == "Running…"
 
 
 def test_run_project_implementation_loop_check_wraps_not_running(tmp_path: Path) -> None:
@@ -2346,76 +1980,6 @@ def test_run_project_bug_hunt_install_reports_oserror(
     assert "Permission denied" in result.get("error", "")
 
 
-def test_bug_hunt_install_done_does_not_claim_enabled_on_failure() -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    lines: list[str] = []
-    app._queue_home_log = lambda msg: lines.append(str(msg))  # type: ignore[method-assign]
-    app._refresh_home_dashboard = lambda **_k: None  # type: ignore[method-assign]
-    app._bug_hunt_install_done({"ok": False, "error": "Bug-hunt install incomplete — missing: rule"})
-    assert lines and "missing" in lines[0].lower()
-    assert not any("Bug hunt enabled" in line for line in lines)
-
-
-def test_bug_hunt_install_done_logs_chat_trigger() -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    lines: list[str] = []
-    refreshed: list[bool] = []
-    app._queue_home_log = lambda msg: lines.append(str(msg))  # type: ignore[method-assign]
-    app._set_controls_last = lambda msg: None  # type: ignore[method-assign]
-    app._refresh_home_dashboard = lambda **_k: refreshed.append(True)  # type: ignore[method-assign]
-    app._bug_hunt_install_done(
-        {"ok": True, "files_written": ["a", "b"], "iterations": 50}
-    )
-    assert refreshed == [True]
-    assert any("Bug hunt enabled" in line for line in lines)
-    assert any("2 file(s)" in line for line in lines)
-    app._bug_hunt_install_done(
-        {"ok": True, "files_written": [], "iterations": 50, "pause_seconds": 10}
-    )
-    assert any("already current" in line for line in lines)
-    assert any("50 committed fixes" in line for line in lines)
-    assert any("10s pause" in line for line in lines)
-    assert not any("0 file(s)" in line for line in lines)
-
-
-def test_on_bug_hunt_install_sends_workspace_link_to_service(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    workspace = tmp_path / "dead.code-workspace"
-    workspace.write_text('{"folders":[{"path":"missing"}]}', encoding="utf-8")
-    shown: list[tuple] = []
-    sent: list[Path] = []
-    monkeypatch.setattr(
-        "hive_planner.launcher.app.messagebox.showwarning",
-        lambda *a, **k: shown.append(a),
-    )
-    monkeypatch.setattr(
-        "hive_planner.launcher.app.run_project_bug_hunt_install",
-        lambda root, **k: sent.append(Path(root)) or {"ok": False, "error": "Workspace file has no folder on disk"},
-    )
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.config = LauncherConfig(active_project=str(workspace))
-    started: list[str] = []
-    app._start_home_action = lambda msg: started.append(str(msg))  # type: ignore[method-assign]
-    app._run_bg = lambda fn, cb: cb(fn())  # type: ignore[method-assign]
-    app._project_done_callback = lambda _label, on_done: on_done  # type: ignore[method-assign]
-    lines: list[str] = []
-    app._queue_home_log = lambda msg: lines.append(str(msg))  # type: ignore[method-assign]
-    app._refresh_home_dashboard = lambda **_k: None  # type: ignore[method-assign]
-    app._on_bug_hunt_install()
-    assert shown == []
-    assert started
-    assert sent == [workspace]
-    assert any("folder" in line.lower() for line in lines)
-    assert not any("Bug hunt enabled" in line for line in lines)
-
-
 def test_on_update_linked_repo_sends_active_project_to_update_service(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2467,41 +2031,6 @@ def test_sources_home_action_opens_unified_loader_with_github_support() -> None:
     assert app._home_action_command("load_sources") == app._on_load_cartridge
 
 
-def test_sync_controls_command_choices_without_command_var() -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.controls_loop = type("Var", (), {"get": lambda self: "Bug hunt"})()
-    app._sync_controls_command_choices()
-
-
-def test_sync_controls_command_choices_survives_destroyed_command_box() -> None:
-    import tkinter as tk
-
-    from hive_planner.launcher.app import HivePlannerApp
-
-    class _Var:
-        def __init__(self, value: str) -> None:
-            self._value = value
-
-        def get(self) -> str:
-            return self._value
-
-        def set(self, value: str) -> None:
-            self._value = value
-
-    class _DeadBox:
-        def configure(self, **_kwargs) -> None:
-            raise tk.TclError("invalid command name")
-
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.controls_loop = _Var("Bug hunt")
-    app.controls_command = _Var("Status")
-    app.controls_command_box = _DeadBox()
-    app._sync_controls_command_choices()
-    assert app.controls_command.get() == "Enable"
-
-
 def test_start_home_action_updates_controls_last_when_home_log_exists() -> None:
     from hive_planner.launcher.app import HivePlannerApp
 
@@ -2519,87 +2048,6 @@ def test_start_home_action_updates_controls_last_when_home_log_exists() -> None:
     app._append_log = lambda *_a, **_k: None  # type: ignore[method-assign]
     app._start_home_action("Starting implementation loop…")
     assert app.controls_last.value == "Starting implementation loop…"
-
-
-def test_on_bug_hunt_install_rejects_out_of_range_iterations(monkeypatch: pytest.MonkeyPatch) -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    shown: list[tuple] = []
-    monkeypatch.setattr(
-        "hive_planner.launcher.app.messagebox.showwarning",
-        lambda *a, **k: shown.append(a),
-    )
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.config = LauncherConfig(active_project=str(Path("C:/linked")))
-    app.controls_bug_iterations = type("Var", (), {"get": lambda self: "0"})()
-    started: list[str] = []
-    app._start_home_action = lambda msg: started.append(str(msg))  # type: ignore[method-assign]
-    app._run_bg = lambda *_a, **_k: started.append("bg")  # type: ignore[method-assign]
-    app._on_bug_hunt_install()
-    assert started == []
-    assert shown
-    assert "1" in shown[0][1] and "200" in shown[0][1]
-    assert "iterations" not in shown[0][1].lower()
-
-
-def test_controls_iterations_accept_a_whole_decimal(monkeypatch: pytest.MonkeyPatch) -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.controls_bug_iterations = type("Var", (), {"get": lambda self: "50.0"})()
-    assert app._controls_bug_hunt_iterations() == 50
-    app.controls_bug_iterations = type("Var", (), {"get": lambda self: ""})()
-    assert app._controls_bug_hunt_iterations() == 50
-    shown: list[tuple] = []
-    monkeypatch.setattr(
-        "hive_planner.launcher.app.messagebox.showwarning",
-        lambda *a, **k: shown.append(a),
-    )
-    app.controls_bug_iterations = type("Var", (), {"get": lambda self: "1.5"})()
-    assert app._controls_bug_hunt_iterations() is None
-    assert shown and "whole number" in shown[0][1]
-
-
-def test_controls_pause_blank_is_ten_zero_skips_and_garbage_warns(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.controls_bug_pause = type("Var", (), {"get": lambda self: ""})()
-    assert app._controls_bug_hunt_pause() == 10
-    app.controls_bug_pause = type("Var", (), {"get": lambda self: "0"})()
-    assert app._controls_bug_hunt_pause() == 0
-    app.controls_bug_pause = type("Var", (), {"get": lambda self: "12"})()
-    assert app._controls_bug_hunt_pause() == 12
-    shown: list[tuple] = []
-    monkeypatch.setattr(
-        "hive_planner.launcher.app.messagebox.showwarning",
-        lambda *a, **k: shown.append(a),
-    )
-    app.controls_bug_pause = type("Var", (), {"get": lambda self: "-3"})()
-    assert app._controls_bug_hunt_pause() is None
-    assert shown and "Pause seconds" in shown[0][0]
-    assert "0 or greater" in shown[0][1]
-
-
-def test_on_bug_hunt_install_warns_when_no_project(monkeypatch: pytest.MonkeyPatch) -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    shown: list[tuple] = []
-    monkeypatch.setattr(
-        "hive_planner.launcher.app.messagebox.showwarning",
-        lambda *a, **k: shown.append(a),
-    )
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.config = LauncherConfig(active_project="")
-    started: list[str] = []
-    app._start_home_action = lambda msg: started.append(str(msg))  # type: ignore[method-assign]
-    app._run_bg = lambda *_a, **_k: started.append("bg")  # type: ignore[method-assign]
-    app._on_bug_hunt_install()
-    assert started == []
-    assert shown
-    assert "Link a workspace first" in shown[0][1]
 
 
 def test_run_deploy_agent_handoff_headless_skips_cursor_plugin(tmp_path: Path) -> None:
@@ -3270,127 +2718,11 @@ def test_bug_hunt_prompt_template_keeps_the_loop_moving() -> None:
     assert "After the outcome row" not in found.prompt
     assert "stop hook appends the rank row" in found.prompt
     assert "The stop hook waits the script's pause" in found.prompt
-    assert "Enter 0 to skip the wait" in found.prompt
-    assert "The Pause seconds box starts at 10" in found.prompt
+    assert "0 skips the wait" in found.prompt
+    assert "The pause starts at 10 seconds" in found.prompt
     assert "Leave Pause seconds blank" not in found.prompt
     assert "@.cursor/commands/bug-hunt.md" in found.prompt
-    assert "Pause seconds live on a Controls block" in found.prompt
-
-
-def test_format_loop_gate_includes_dirty_paths() -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    text = app._format_loop_gate(
-        {
-            "ok": False,
-            "error": "unrelated dirty paths block start",
-            "dirty": ["notes.txt", "scratch.py"],
-            "feature_scope": ["src/bug_hunt.py"],
-            "related_dirty": ["src/bug_hunt.py"],
-            "unrelated_dirty": ["notes.txt", "scratch.py"],
-            "dirty_confidence": 0.25,
-            "dirty_confidence_tier": "low",
-            "dirty_confidence_reasons": ["human approval is required"],
-            "dirty_auto_start": False,
-        }
-    )
-    assert "ok=False" in text
-    assert "notes.txt" in text
-    assert "scratch.py" in text
-    assert "feature_scope=src/bug_hunt.py" in text
-    assert "related_dirty=src/bug_hunt.py" in text
-    assert "unrelated_dirty=notes.txt, scratch.py" in text
-    assert "dirty_confidence=0.25" in text
-    assert "dirty_confidence_tier=low" in text
-    assert "dirty_auto_start=False" in text
-    assert "unrelated dirty" in text
-
-
-def test_format_loop_gate_does_not_repeat_blocked_reason() -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    text = app._format_loop_gate(
-        {
-            "ok": False,
-            "ready": False,
-            "action": "status",
-            "blocked_reason": "not ready",
-            "error": "not ready",
-            "missing": ["docs/specs/x/spec.md"],
-        }
-    )
-    assert text.count("not ready") == 1
-    assert "spec.md" in text
-
-
-def test_start_done_dirty_retry_without_ctx_does_not_throw(monkeypatch: pytest.MonkeyPatch) -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    logged: list[dict] = []
-    monkeypatch.setattr(
-        "hive_planner.launcher.app.messagebox.askyesno",
-        lambda *a, **k: True,
-    )
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.root = object()
-    app._log_loop_gate = lambda result: logged.append(result)  # type: ignore[method-assign]
-    app._run_loop_start = lambda *a, **k: logged.append({"ran": True})  # type: ignore[method-assign]
-    app._implementation_loop_start_done(
-        {"ok": False, "error": "unrelated dirty paths block start", "dirty": ["notes.txt"]}
-    )
-    assert logged
-    assert logged[0].get("ran") is not True
-
-
-def test_start_done_retry_uses_the_ctx_from_that_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pathlib import Path
-
-    from hive_planner.launcher.app import HivePlannerApp
-
-    calls: list[tuple] = []
-    monkeypatch.setattr(
-        "hive_planner.launcher.app.messagebox.askyesno",
-        lambda *a, **k: True,
-    )
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.root = object()
-    app._loop_start_ctx = {
-        "link": Path("later"),
-        "feature": "later",
-        "allow_dirty": True,
-        "force_feature": True,
-    }
-    app._run_loop_start = lambda *args, **kwargs: calls.append((args, kwargs))  # type: ignore[method-assign]
-    app._implementation_loop_start_done(
-        {"ok": False, "error": "unrelated dirty paths block start"},
-        {"link": Path("mine"), "feature": "mine", "allow_dirty": False, "force_feature": False},
-    )
-    assert calls
-    assert calls[0][0][0] == Path("mine")
-    assert calls[0][0][1] == "mine"
-    assert calls[0][1]["allow_dirty"] is True
-    assert calls[0][1]["force_feature"] is False
-
-
-def test_handoff_done_cap_retry_without_ctx_does_not_throw(monkeypatch: pytest.MonkeyPatch) -> None:
-    from hive_planner.launcher.app import HivePlannerApp
-
-    logged: list[dict] = []
-    monkeypatch.setattr(
-        "hive_planner.launcher.app.messagebox.askyesno",
-        lambda *a, **k: True,
-    )
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app.root = object()
-    app._log_loop_gate = lambda result: logged.append(result)  # type: ignore[method-assign]
-    app._run_loop_handoff = lambda *a, **k: logged.append({"ran": True})  # type: ignore[method-assign]
-    app._implementation_loop_handoff_done(
-        {"ok": False, "error": "pass --continue-after-cap", "blocked_reason": "continue-after-cap"}
-    )
-    assert logged
-    assert logged[0].get("ran") is not True
+    assert "Loop set to Bug hunt, then Run" in found.prompt
 
 
 def test_implementation_loop_prompt_template_keeps_chat_and_home() -> None:
@@ -3401,12 +2733,9 @@ def test_implementation_loop_prompt_template_keeps_chat_and_home() -> None:
     assert found.title == "Start the implementation loop"
     assert found.prompt.lstrip().startswith("implementation loop")
     assert "@.cursor/commands/implementation-loop.md" in found.prompt
-    assert "Loop controls" in found.prompt
     assert "CodeSpec" in found.prompt
-    assert "Each block has its own Run, including Enable and Check pack" in found.prompt
-    assert "one Run command" not in found.prompt
-    assert "Check" in found.prompt
-    assert "Commit" in found.prompt
+    assert "the Code Spec block, then Run" in found.prompt
+    assert "do not run start again" in found.prompt
 
 
 def test_agnostic_loop_prompt_template_names_codespec_and_block_enable() -> None:
@@ -3416,7 +2745,7 @@ def test_agnostic_loop_prompt_template_names_codespec_and_block_enable() -> None
     assert found is not None
     assert found.prompt.lstrip().startswith("agnostic loop")
     assert "not CodeSpec and not a bug hunt" in found.prompt
-    assert "Enable is Run on an Agnostic loop block" in found.prompt
+    assert "the Agnostic loop block, then Run" in found.prompt
 
 
 def test_get_agent_prompt_template_by_id() -> None:
@@ -5124,7 +4453,7 @@ def test_delete_project_profile_removes_metadata(tmp_path: Path) -> None:
 
 
 def test_delete_profile_clears_normalized_profile_cache(tmp_path: Path) -> None:
-    from hive_planner.launcher.config import clear_project_profile_cache, normalize_project_path
+    from hive_planner.launcher.config import clear_project_profile_cache
 
     project = tmp_path / "demo"
     project.mkdir()
@@ -7257,6 +6586,43 @@ def test_flush_scroll_layout_applies_the_paused_width(monkeypatch) -> None:
         root.destroy()
 
 
+def test_a_width_change_during_a_layout_pass_is_not_lost(monkeypatch) -> None:
+    import tkinter as tk
+
+    from hive_planner.launcher.app import HivePlannerApp
+
+    monkeypatch.setattr(HivePlannerApp, "_run_resize_chunk", lambda self: None)
+    try:
+        root = tk.Tk()
+    except tk.TclError as exc:
+        pytest.skip(f"tk unavailable: {exc}")
+    try:
+        root.attributes("-alpha", 0)
+    except tk.TclError:
+        root.withdraw()
+    root.geometry("600x160")
+    try:
+        app = HivePlannerApp.__new__(HivePlannerApp)
+        parent = tk.Frame(root)
+        parent.pack(fill="both", expand=True)
+        _inner, canvas = app._scrollable_tab(parent)
+        window_id = canvas.find_all()[0]
+        root.update()
+        real = canvas.update_idletasks
+
+        def resized_mid_pass() -> None:  # Tk delivers the new width while the old one is being laid out
+            monkeypatch.setattr(canvas, "update_idletasks", real)
+            root.geometry("480x160")
+            root.update()
+
+        monkeypatch.setattr(canvas, "update_idletasks", resized_mid_pass)
+        canvas._hive_flush_scroll_layout()
+        canvas._hive_flush_scroll_layout()
+        assert int(canvas.itemcget(window_id, "width")) == canvas.winfo_width()
+    finally:
+        root.destroy()
+
+
 def test_attach_hover_tooltip_binds_widget_events() -> None:
     import tkinter as tk
 
@@ -7409,67 +6775,6 @@ def test_note_stale_bg_result_clears_controls_in_progress() -> None:
     app._note_stale_bg_result({"ok": True, "action": "start"})
     assert "dashboard refresh" in app.controls_last.get()
     assert "Starting implementation loop" not in app.controls_last.get()
-
-
-def test_choose_without_arm_ignores_invalid_cycles(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pathlib import Path
-
-    from hive_planner.launcher.app import HivePlannerApp
-
-    class _Var:
-        def __init__(self, value) -> None:
-            self._value = value
-
-        def get(self):
-            return self._value
-
-    warned: list[object] = []
-    monkeypatch.setattr(
-        "hive_planner.launcher.app.messagebox.showwarning",
-        lambda *a, **k: warned.append(a),
-    )
-    started: list[str] = []
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app._require_active_link = lambda: Path("C:/proj")  # type: ignore[method-assign]
-    app.controls_agn_open = _Var("")
-    app.controls_agn_arm_choose = _Var(False)
-    app.controls_agn_cycles = _Var("not-a-number")
-    app._start_home_action = lambda message: started.append(message)  # type: ignore[method-assign]
-    app._run_bg = lambda work, done: started.append("bg")  # type: ignore[method-assign]
-    app._project_done_callback = lambda label, on_done: on_done  # type: ignore[method-assign]
-    app._on_agnostic_loop_choose()
-    assert not warned
-    assert started == ["Choosing agnostic-loop reward…", "bg"]
-
-
-def test_choose_with_arm_rejects_invalid_cycles(monkeypatch: pytest.MonkeyPatch) -> None:
-    from pathlib import Path
-
-    from hive_planner.launcher.app import HivePlannerApp
-
-    class _Var:
-        def __init__(self, value) -> None:
-            self._value = value
-
-        def get(self):
-            return self._value
-
-    warned: list[object] = []
-    monkeypatch.setattr(
-        "hive_planner.launcher.app.messagebox.showwarning",
-        lambda *a, **k: warned.append(a),
-    )
-    started: list[str] = []
-    app = HivePlannerApp.__new__(HivePlannerApp)
-    app._require_active_link = lambda: Path("C:/proj")  # type: ignore[method-assign]
-    app.controls_agn_open = _Var("")
-    app.controls_agn_arm_choose = _Var(True)
-    app.controls_agn_cycles = _Var("not-a-number")
-    app._start_home_action = lambda message: started.append(message)  # type: ignore[method-assign]
-    app._run_bg = lambda work, done: started.append("bg")  # type: ignore[method-assign]
-    app._on_agnostic_loop_choose()
-    assert warned
-    assert started == []
 
 
 def test_note_stale_bg_result_refreshes_dashboard_for_cartridge() -> None:
@@ -7888,7 +7193,7 @@ def test_bootstrap_and_activate_failure_queues_home_log(tmp_path: Path, monkeypa
 
 
 def test_load_config_reads_default_agent_handoff(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from hive_planner.launcher.config import config_path, load_config, save_config
+    from hive_planner.launcher.config import load_config, save_config
 
     cfg_dir = tmp_path / "cfg"
     cfg_dir.mkdir()

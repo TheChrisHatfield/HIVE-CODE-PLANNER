@@ -20,7 +20,7 @@ from hive_planner.launcher.bootstrap_state import (
     summarize_bootstrap_state,
 )
 from hive_planner.launcher.config import (
-    LauncherConfig,
+    PAGER_FOLDERS_MAX,
     linked_project_exists,
     load_config,
     normalize_project_path,
@@ -41,7 +41,6 @@ from hive_planner.launcher.home_groups import (
 from hive_planner.launcher.service import (
     CursorWorkspace,
     classify_workspace,
-    detect_active_cursor_project,
     discover_workspaces,
     ide_for_project,
     discover_python_installations,
@@ -52,6 +51,8 @@ from hive_planner.launcher.service import (
     open_path_in_explorer,
     pick_hive_bootstrap_target,
     prepare_linked_project_root,
+    run_create_lane_files,
+    run_repair_missing_handoff_files,
     resolve_linked_project_root,
     run_cartridge_import_folder,
     run_cartridge_load_sources,
@@ -70,28 +71,9 @@ from hive_planner.launcher.service import (
     run_install,
     run_legacy_deployment_scan,
     run_cl_migrate,
-    peek_agnostic_loop_status,
-    peek_bug_hunt_status,
-    run_project_agnostic_loop_arm,
-    run_project_agnostic_loop_begin,
-    run_project_agnostic_loop_choose,
-    run_project_agnostic_loop_install,
-    run_project_agnostic_loop_observe,
-    run_project_agnostic_loop_review,
-    run_project_agnostic_loop_rewards,
-    run_project_agnostic_loop_status,
-    run_project_bug_hunt_install,
     peek_hive_planner_mcp,
-    peek_implementation_loop_pack,
     run_set_hive_planner_mcp,
     run_setup_agent_files,
-    run_project_implementation_loop_accept,
-    run_project_implementation_loop_check,
-    run_project_implementation_loop_commit,
-    run_project_implementation_loop_handoff,
-    run_project_implementation_loop_install,
-    run_project_implementation_loop_start,
-    run_project_implementation_loop_status,
     run_project_ci_check,
     run_project_init,
     run_project_map_sync,
@@ -101,7 +83,6 @@ from hive_planner.launcher.service import (
     run_wiring_audit_check,
     run_wiring_audit_record,
     summarize_linked_project,
-    summarize_project,
     cl_runtime_status_label,
     wiring_audit_status_label,
     workspace_primary_folder,
@@ -136,6 +117,7 @@ from hive_planner.launcher.theme import (
     secondary_button,
     set_touch_mode,
     touch_mode,
+    touch_dragging,
     tile,
     toggle_button,
     bind_mousewheel,
@@ -143,6 +125,8 @@ from hive_planner.launcher.theme import (
 from hive_planner.runtime_paths import APP_DISPLAY_NAME
 from hive_planner.launcher import console_win, shell_layout, touch_focus, window_still
 from hive_planner.launcher import responsive
+from hive_planner.launcher import dropdown
+from hive_planner.launcher.dropdown import ChoiceList, bind_list_keys, matching, row_look, screen_of, search_entry
 from hive_planner.launcher import home_drag, ide_agent_files, ide_projects
 from hive_planner.launcher.guide_view import render_guide
 from hive_planner.launcher import settings_layout as settings_ui
@@ -203,7 +187,32 @@ def _linked_display_name(path: str) -> str:
     return entry.name or path
 
 
+def _capture_projects(active: str, recent: list[str]) -> list[dict]:
+    """The linked workspaces the browser extension may save a chat into, the active one marked."""
+    found: list[dict] = []
+    seen: set[str] = set()
+    for link in [*recent, active]:
+        if not link or link in seen or not _linked_path_exists(link):
+            continue
+        seen.add(link)
+        root = resolve_linked_project_root(Path(link))
+        if root:
+            found.append({"id": link, "name": _linked_display_name(link), "active": link == active, "root": root})
+    names = [entry["name"] for entry in found]
+    for entry in found:
+        if names.count(entry["name"]) > 1:  # two checkouts with one name: add the folder above
+            entry["name"] = f"{entry['name']}  ({Path(entry['id']).parent.name or entry['id']})"
+    return found
+
+
 IDE_AUTOMATIC = "Automatic"
+
+
+VOICE_LOAD_CHOICES = ("When I press the mic", "As soon as Hive opens")
+VOICE_IDLE_LABELS = {
+    "After 20 seconds": 20, "After 2 minutes": 120, "After 10 minutes": 600, "After 30 minutes": 1800,
+    "After 1 hour": 3600, "Never": 0,
+}  # seconds
 
 
 class HivePlannerApp:
@@ -855,8 +864,6 @@ class HivePlannerApp:
             master=root,
             value="Pick the active project on Projects, then use these controls.",
         )
-        self.controls_active_label = tk.StringVar(master=root, value="")
-        self._controls_link_key = ""
         self._header_detail_label: tk.Label | None = None
         self._status_value_labels: dict[str, tk.Label] = {}
         self._home_canvas: tk.Canvas | None = None
@@ -873,10 +880,13 @@ class HivePlannerApp:
         set_touch_mode(root, touch_mode_on(self.config))
         # Keep-mouse-focus (R18) is applied once the window has opened and been activated, so it opens focused.
         root.after(1500, self._apply_keep_focus)
+        # After the window is up: create any Hive files the active project is missing.
+        root.after(1200, self._repair_active_project_on_start)
         # Typing in Hive hands the keyboard to Hive and gives it back afterwards (R19).
         self._typing = touch_focus.TypingFocus(root)
         self._install_typing_hooks(root)
         apply_ttk_style(root)
+        dropdown.install(root)  # R20: every drop-down opens a large list
         self._side_rule = shell_layout.SidePanelRule(
             shell_layout.side_panel_breakpoint(PANEL_WIDTH, gap=gap, padding=pad)
         )
@@ -895,6 +905,8 @@ class HivePlannerApp:
             self._voice_host,
             on_back=self._voice_on_back,
             on_menu=self._voice_on_menu,
+            gpu_state=self.voice_controller.gpu_state,
+            on_release=self._voice_release_gpus,
             on_mic=self.voice_controller.on_mic,
             on_mute=self.voice_controller.on_mute,
             on_end=self._voice_on_end,
@@ -923,6 +935,7 @@ class HivePlannerApp:
         from hive_planner.launcher.agent_control import start_agent_control
 
         self._agent_control = start_agent_control(self)
+        self._start_chat_capture()
         self.root.protocol("WM_DELETE_WINDOW", self._on_app_close)
 
         self.container = panel(root, padding=pad)
@@ -941,11 +954,79 @@ class HivePlannerApp:
 
         return is_portable_runtime()
 
+    def _start_chat_capture(self) -> None:
+        """Host the receiver for the Hive Chat Capture extension while the launcher is open.
+
+        It saves into whichever project is active when a chat arrives. If another Hive already
+        holds the port, that one serves and this one stays quiet.
+        """
+        from hive_planner.chat_capture import start_server
+
+        self._chat_capture = None
+        if os.environ.get("HIVE_CHAT_CAPTURE") == "0":  # off switch; the tests set it
+            return
+
+        def active_root() -> Path | None:
+            raw = getattr(getattr(self, "config", None), "active_project", None)
+            return resolve_linked_project_root(Path(raw)) if raw else None
+
+        def linked_projects() -> list[dict]:
+            config = getattr(self, "config", None)
+            return [] if config is None else _capture_projects(config.active_project, list(config.recent_projects))
+
+        def saved(link: str | None, root: Path, result: dict) -> None:
+            # Called on the listener's thread; the window is only touched from its own.
+            self.root.after(0, lambda: self._announce_chat_capture(link, root, result))
+
+        try:
+            self._chat_capture = start_server(active_root, projects=linked_projects, on_saved=saved)
+        except Exception:  # noqa: BLE001 - a receiver problem must not stop the launcher
+            self._chat_capture = None
+
+    def _announce_chat_capture(self, link: str | None, root: Path, result: dict) -> None:
+        """Say in Output that the browser extension added a source, as Load Sources does."""
+        def plain(text: object, limit: int = 500) -> str:
+            # The title comes from a web page: one line, no control characters, so it cannot fake a log line.
+            return "".join(c for c in " ".join(str(text).split()) if c.isprintable())[:limit]
+
+        indexed = bool(result.get("ingested"))
+        lines = [
+            f"Sources loaded — chat \"{plain(result.get('title', 'chat'), 80)}\" added to {Path(root).name} "
+            f"from the browser extension{', indexed' if indexed else ', not indexed yet'}.",
+            f"  staged: {plain(result.get('saved', ''))}",
+            *(f"Warning: {plain(warning)}" for warning in result.get("warnings") or []),
+        ]
+        scope = normalize_project_path(link) if link else self._home_log_scope_key()
+        elsewhere = scope != self._home_log_scope_key()
+        try:
+            for line in lines:
+                self._emit_home_log(line)  # where the user is looking now
+                if elsewhere:
+                    self._remember_home_log_for_scope(scope, line)  # and in that project's own Output
+            self._set_controls_last(lines[0])
+        except tk.TclError:
+            return  # the window is closing
+
     def _on_app_close(self) -> None:
         from hive_planner.launcher.agent_control import stop_agent_control
 
-        # neither of these may keep the window from closing or the speech models loaded
-        for step in (lambda: stop_agent_control(getattr(self, "_agent_control", None)), self._save_window_state):
+        def stop_chat_capture() -> None:
+            server = getattr(self, "_chat_capture", None)
+            if server is not None:
+                server.stop()
+
+        def stop_pulses() -> None:  # pager_system R146: a ping that nobody can see must not outlive the window
+            for owner in [getattr(self, "_pager_panel", None), *self._pager_extra_panels().values()]:
+                if owner is not None:
+                    owner.pulse_runner.stop(wait=True)
+
+        # none of these may keep the window from closing or the speech models loaded
+        for step in (
+            lambda: stop_agent_control(getattr(self, "_agent_control", None)),
+            stop_chat_capture,
+            stop_pulses,
+            self._save_window_state,
+        ):
             try:
                 step()
             except Exception:  # noqa: BLE001 - the app is closing
@@ -1082,6 +1163,7 @@ class HivePlannerApp:
         if getattr(root, "_hive_typing_hooks", False):
             return
         root._hive_typing_hooks = True  # type: ignore[attr-defined]
+        root._hive_list_needs_keyboard = self._on_list_needs_keyboard  # type: ignore[attr-defined]
         for cls in self._TEXT_CLASSES:
             root.bind_class(cls, "<ButtonRelease-1>", self._on_text_tap, add="+")
         root.bind_all("<ButtonPress-1>", self._on_tap_elsewhere, add="+")
@@ -1095,9 +1177,30 @@ class HivePlannerApp:
         try:
             if not isinstance(widget, tk.Misc) or widget.winfo_toplevel() is not self.root:
                 return  # a dialog's own text box keeps its normal focus
+            if widget.winfo_class() == "TCombobox" and widget.instate(["readonly"]):
+                return  # nothing to type: a list with a search field asks for the keyboard itself
         except tk.TclError:
             return  # the widget was destroyed during the tap
         typing.begin()
+
+    def _on_list_needs_keyboard(self, widget):
+        """A drop-down list with a search field opened from the main window: take the keyboard (R19).
+
+        The open list holds the pointer, so the field never gets the release that `_on_text_tap` waits for.
+        Returns what to call when the list closes, or None. A field that cannot be typed in has no use
+        for the keyboard after that, unless Hive already had it before the list opened."""
+        typing = getattr(self, "_typing", None)
+        if typing is None or not getattr(self.config, "touch_keep_focus", False):
+            return
+        try:
+            if widget.winfo_toplevel() is not self.root:
+                return
+        except tk.TclError:
+            return
+        had_it = typing.active
+        if typing.begin() and not had_it and widget.instate(["readonly"]):
+            return typing.end
+        return None
 
     def _on_tap_elsewhere(self, event) -> None:
         """A tap outside the text boxes ends typing: the previous window gets the keyboard back (R19)."""
@@ -1108,6 +1211,8 @@ class HivePlannerApp:
         try:
             if isinstance(widget, tk.Misc) and widget.winfo_class() in self._TEXT_CLASSES:
                 return
+            if isinstance(widget, tk.Misc) and getattr(widget.winfo_toplevel(), "_hive_dropdown", False):
+                return  # the list of a drop-down is part of the field it belongs to
         except tk.TclError:
             pass  # the widget was destroyed during the tap: treat the tap as elsewhere
         typing.end()
@@ -1811,6 +1916,8 @@ class HivePlannerApp:
                 return
             finally:
                 state["applying"] = False
+            if int(state["width"]) != width:  # the canvas changed while this width was being laid out
+                _enqueue()
 
         def _apply_scroll() -> None:
             if state["applying"]:
@@ -1847,13 +1954,12 @@ class HivePlannerApp:
             self._resize_put("canvas_redraw", slot, apply, hold_ms=float(drag_pause_ms))
 
         def _on_width(event) -> None:
-            if state["applying"]:
-                return
             try:
-                state["width"] = int(event.width)
+                state["width"] = int(event.width)  # kept even mid-layout: Tk will not say it twice
             except (tk.TclError, TypeError, ValueError):
                 return
-            _enqueue()
+            if not state["applying"]:
+                _enqueue()
 
         def _on_scroll(_event=None) -> None:
             if state["applying"]:
@@ -2025,6 +2131,23 @@ class HivePlannerApp:
             self._pending_home_log = []
         self._pending_home_log.append(text)
 
+    def _log_created_files(self, result: dict) -> None:
+        for rel in result.get("created", []):
+            self._queue_home_log(f"Created missing Hive file: {rel}")
+        for warning in result.get("warnings", []):
+            self._queue_home_log(f"Warning: {warning}")
+
+    def _repair_opened_project(self, path: Path | str) -> None:
+        result = run_repair_missing_handoff_files(self.config, Path(path))
+        self._log_created_files(result)
+
+    def _repair_active_project_on_start(self) -> None:
+        if not self.config.active_project:
+            return
+        self._repair_opened_project(self.config.active_project)
+        if self._dashboard_alive():
+            self._soft_refresh_dashboard(reload_config=False)
+
     def _queue_handoff_repair_warning(self, state: BootstrapState) -> None:
         if not state.needs_handoff_repair:
             return
@@ -2130,7 +2253,16 @@ class HivePlannerApp:
         self._pending_home_log.clear()
 
     def _on_install_browser_extension(self) -> None:
-        from hive_planner.browser_ext import BROWSERS, BrowserExtError, detect_browsers, set_up_for_browser
+        from hive_planner.browser_ext import (
+            BROWSERS,
+            CRX_WARNING,
+            BrowserExtError,
+            InstallGuide,
+            detect_browsers,
+            pack_extension_as_crx,
+            set_up_for_browser,
+        )
+        from hive_planner.launcher.prose import FIT_EVENT, PROSE_FONT, Prose
 
         detected = detect_browsers()
         dialog = self._dialog()
@@ -2138,73 +2270,116 @@ class HivePlannerApp:
         dialog.configure(bg=COLORS["bg"])
         dialog.transient(self.root)
         dialog.grab_set()
-        dialog.geometry("560x420")
-        dialog.minsize(520, 380)
+        # The text measures its own height once it has a width, so the window opens short and
+        # unseen, grows to fit, and is shown then (see grow_to_fit).
+        width = settings_ui.px(dialog, 620)
+        dialog.geometry(f"{width}x{settings_ui.px(dialog, 240)}")
+        dialog.minsize(settings_ui.px(dialog, 520), settings_ui.px(dialog, 240))
+        try:
+            dialog.attributes("-alpha", 0.0)
+        except tk.TclError:
+            pass
 
         parent = tk.Frame(dialog, bg=COLORS["bg"])
         parent.pack(fill="both", expand=True, padx=16, pady=16)
         panel = card(parent)
-        card_title(panel, "Install ChatGPT Share to Markdown")
-        tk.Label(
-            panel,
-            text=(
-                "Choose the browser you use. Hive copies the extension, opens that browser on "
-                "its extensions page, and opens the folder. Then, in the browser: turn on "
-                "Developer mode and click Load unpacked."
-            ),
-            bg=COLORS["card"],
-            fg=COLORS["muted"],
-            font=FONT_SUBTITLE,
-            wraplength=500,
-            justify="left",
-        ).pack(anchor="w", padx=12, pady=(0, 8))
+        card_title(panel, "Install Hive Chat Capture")
 
-        choice = tk.StringVar(value="")
         usable = [key for key, exe in detected.items() if exe and BROWSERS[key].page]
-        choice.set(usable[0] if usable else "")
-        for key, browser in BROWSERS.items():
-            if browser.page is None:
-                status = "not supported yet"
-            elif detected[key]:
-                status = "installed"
-            else:
-                status = "not found on this computer"
-            ok = key in usable
+        missing = [b.name for key, b in BROWSERS.items() if b.page and not detected.get(key)]
+        unsupported = [b.name for b in BROWSERS.values() if b.page is None]
+        choice = tk.StringVar(value=usable[0] if usable else "")
+
+        about = Prose(panel)
+        about.pack(fill="x", padx=12)
+        about.show([
+            ("body", "Sends the web chat you have open (ChatGPT, Claude, Gemini and others) to this project's context library."),
+        ])
+        browser_heading = Prose(panel)
+        browser_heading.pack(fill="x", padx=12)
+        browser_heading.show([("heading", "Browser")])
+        for key in usable:
             tk.Radiobutton(
                 panel,
-                text=f"{browser.name}  —  {status}",
+                text=BROWSERS[key].name,
                 variable=choice,
                 value=key,
-                state="normal" if ok else "disabled",
                 bg=COLORS["card"],
-                fg=COLORS["fg"] if ok else COLORS["muted"],
+                fg=COLORS["fg"],
                 selectcolor=COLORS["card"],
                 activebackground=COLORS["card"],
                 anchor="w",
-                font=FONT_SUBTITLE,
-            ).pack(anchor="w", padx=12, pady=2)
+                font=PROSE_FONT,
+            ).pack(anchor="w", padx=12, pady=1)
 
+        browsers_note: list[tuple[str, str]] = []
         if not usable:
-            tk.Label(
-                panel,
-                text="No supported browser was found on this computer. Install Chrome, Edge, Brave, Opera, or Vivaldi, then open this again.",
-                bg=COLORS["card"],
-                fg=COLORS["muted"],
-                font=FONT_SUBTITLE,
-                wraplength=500,
-                justify="left",
-            ).pack(anchor="w", padx=12, pady=(4, 0))
+            browsers_note.append((
+                "body",
+                "No supported browser was found on this computer. Install Chrome, Edge, Brave, Opera or Vivaldi, then open this again.",
+            ))
+        else:
+            absent = [f"Not found on this computer: {', '.join(missing)}."] if missing else []
+            absent += [f"Not supported yet: {', '.join(unsupported)}."] if unsupported else []
+            if absent:
+                browsers_note.append(("note", " ".join(absent)))
+        overview = [
+            ("heading", "How to install"),
+            ("step", "Click Install. Hive copies the extension, pairs it with this Hive, and starts the browser."),
+            ("step", "In the browser, open the extensions page and turn on Developer mode."),
+            ("step", "Click Load unpacked and choose the extension folder."),
+            ("note", "The exact address and folder appear here after step 1."),
+        ]
+        guide_text = Prose(panel)
+        guide_text.pack(fill="x", padx=12)
+        guide_text.show(browsers_note + overview)
 
-        status_var = tk.StringVar(value="")
-        tk.Label(
-            panel,
-            textvariable=status_var,
-            bg=COLORS["card"],
-            fg=COLORS["muted"],
-            font=FONT_SUBTITLE,
-            wraplength=500,
-            justify="left",
-        ).pack(anchor="w", padx=12, pady=(10, 4))
+        # What the two copy buttons hold. The clipboard keeps one thing, and the user needs two.
+        clip = {"address": "", "folder": ""}
+        copied_var = tk.StringVar(value="")
+
+        def copy(kind: str, said: str) -> None:
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(clip[kind])
+                copied_var.set(said)
+            except tk.TclError:
+                copied_var.set("Could not copy. Select the text above and press Ctrl+C.")
+
+        copy_row = tk.Frame(panel, bg=COLORS["card"])
+        address_button = secondary_button(
+            copy_row,
+            "Copy address",
+            lambda: copy("address", "Address copied."),
+            tooltip="Copy the extensions address, to paste into the browser's address bar.",
+        )
+        folder_button = secondary_button(
+            copy_row,
+            "Copy folder path",
+            lambda: copy("folder", "Folder path copied."),
+            tooltip="Copy the folder path, to paste into the browser's folder window.",
+        )
+        copied_label = tk.Label(copy_row, textvariable=copied_var, bg=COLORS["card"], fg=COLORS["muted"], font=FONT)
+
+        def show_guide(heading: str, guide: InstallGuide, *, address: str, folder: Path, path_shown: Path | None) -> None:
+            blocks = [("heading", heading), ("body", guide.done), *(("step", step) for step in guide.steps)]
+            if path_shown is not None:
+                blocks.append(("path", str(path_shown)))
+            blocks += [("note", note) for note in guide.notes]
+            # The choice is made: the introduction and the other-way note give their room to the steps.
+            # They go first, so the window grows only by what the steps need.
+            about.pack_forget()
+            other_way.pack_forget()
+            guide_text.show(blocks)
+            clip["address"], clip["folder"] = address, str(folder)
+            for widget in (address_button, folder_button, copied_label):
+                widget.pack_forget()
+            if address:
+                address_button.pack(side="left", padx=(0, 8), pady=4)
+            folder_button.pack(side="left", padx=(0, 8), pady=4)
+            copied_label.pack(side="left", padx=(4, 0))
+            copy_row.pack(anchor="w", padx=8, pady=(0, 4), before=row)
+            grow_to_fit()
 
         def on_install() -> None:
             key = choice.get()
@@ -2212,37 +2387,72 @@ class HivePlannerApp:
                 messagebox.showwarning("No browser", "Pick an installed browser first.", parent=dialog)
                 return
             try:
-                folder, steps = set_up_for_browser(key, detected)
+                folder, guide = set_up_for_browser(key, detected)
             except BrowserExtError as exc:
                 messagebox.showerror("Install browser extension", str(exc), parent=dialog)
                 return
-            try:
-                self.root.clipboard_clear()
-                self.root.clipboard_append(str(folder))
-                copied_note = "(Folder path copied to the clipboard.)"
-            except tk.TclError:
-                copied_note = f"(Could not copy the path. It is: {folder})"
-            status_var.set("\n".join(steps) + "\n" + copied_note)
-            # The steps are longer than the dialog: grow it so they and the buttons stay on screen.
+            browser = BROWSERS[key]
+            show_guide(f"Finish in {browser.name}", guide, address=browser.page or "", folder=folder, path_shown=folder)
+            copy("address", "The address is on your clipboard.")  # it is needed first
+
+        def grow_to_fit(_event: tk.Event | None = None) -> None:
+            # Grow so the text and the buttons stay on screen, then show the window if it was unseen.
             dialog.update_idletasks()
-            width = max(dialog.winfo_width(), dialog.winfo_reqwidth())
-            height = max(dialog.winfo_height(), dialog.winfo_reqheight())
-            dialog.geometry(f"{width}x{height}")
+            wide = max(dialog.winfo_width(), dialog.winfo_reqwidth())
+            room = dialog.winfo_screenheight() - settings_ui.px(dialog, 96)  # leave the taskbar and title bar
+            tall = max(dialog.winfo_height(), min(dialog.winfo_reqheight(), room))
+            if (wide, tall) != (dialog.winfo_width(), dialog.winfo_height()):
+                dialog.geometry(f"{wide}x{tall}")
+            reveal()
+
+        def reveal() -> None:
+            try:
+                dialog.attributes("-alpha", 1.0)
+            except tk.TclError:
+                pass
+
+        def on_download() -> None:
+            folder = filedialog.askdirectory(title="Choose a folder for the extension file", parent=dialog)
+            if not folder:
+                return
+            try:
+                crx, guide = pack_extension_as_crx(Path(folder), detected=detected)
+            except (BrowserExtError, OSError) as exc:  # a folder that cannot be written raises OSError
+                messagebox.showerror("Install browser extension", str(exc), parent=dialog)
+                return
+            show_guide("File saved", guide, address="", folder=crx.parent, path_shown=None)
+            copy("folder", "The folder path is on your clipboard.")
 
         row = tk.Frame(panel, bg=COLORS["card"])
-        row.pack(anchor="w", padx=8, pady=(8, 8))
+        row.pack(anchor="w", padx=8, pady=(8, 4))
         primary_button(
             row,
             "Install",
             on_install,
-            tooltip="Copy the extension and open the chosen browser on its extensions page.",
+            tooltip="Copy the extension and start the chosen browser.",
+        )
+        secondary_button(
+            row,
+            "Download as a file",
+            on_download,
+            tooltip="Save a .crx file to a folder you choose, to drag onto the browser's extensions page.",
         )
         secondary_button(
             row,
             "Close",
             dialog.destroy,
-            tooltip="Close without installing.",
+            tooltip="Close this window.",
         )
+        other_way = Prose(panel)
+        other_way.pack(fill="x", padx=12, pady=(4, 8))
+        file_route = (
+            "Download as a file saves the extension as one .crx file that you drag onto the extensions page. "
+            f"{CRX_WARNING} For Chrome, use Install."
+        )
+        other_way.show([("note", file_route)])
+
+        dialog.bind(FIT_EVENT, grow_to_fit, add="+")
+        dialog.after(400, reveal)  # shown even if no text ever reports a height
 
     def _on_features(self) -> None:
         root = self._active_linked_root()
@@ -2257,7 +2467,11 @@ class HivePlannerApp:
             FeaturePickerScope,
             find_candidate_features_report,
             merge_feature_choices,
+            parse_active_features,
+            retired_features,
             set_active_feature as set_project_active_feature,
+            set_feature_retired,
+            visible_features,
         )
 
         dialog = self._dialog()
@@ -2265,33 +2479,52 @@ class HivePlannerApp:
         dialog.configure(bg=COLORS["bg"])
         dialog.transient(self.root)
         dialog.grab_set()
-        dialog.geometry("520x300")
-        dialog.minsize(480, 260)
+        # Sizes are for 100% display scaling and grow with it, as the text does; the screen is the limit.
+        width = min(settings_ui.px(dialog, 680), dialog.winfo_screenwidth() - 80)
+        height = min(settings_ui.px(dialog, 700), max(settings_ui.px(dialog, 480), dialog.winfo_screenheight() - 120))
+        height = min(height, dialog.winfo_screenheight() - 80)
+        least_width = min(settings_ui.px(dialog, 560), width)
 
         parent = tk.Frame(dialog, bg=COLORS["bg"])
         parent.pack(fill="both", expand=True, padx=16, pady=16)
+        # The rows under the list are packed from the bottom first, so a short window shrinks the list only.
+        action_row = tk.Frame(parent, bg=COLORS["bg"])
+        action_row.pack(side="bottom", fill="x", pady=(8, 0))
         feature_card = card(parent)
+        feature_card.pack_configure(fill="both", expand=True)
         card_title(feature_card, "Features")
         tk.Label(
             feature_card,
             text=(
                 f"Active project: {Path(root).name}\n"
-                "Select an existing feature or add a new feature lane for this project."
+                "Open the list to search or pick a feature. Retire puts an old one out of the way."
             ),
             bg=COLORS["card"],
             fg=COLORS["muted"],
             font=FONT_SUBTITLE,
-            wraplength=480,
+            wraplength=settings_ui.px(dialog, 600),
             justify="left",
         ).pack(anchor="w", padx=12, pady=(0, 8))
-        row = tk.Frame(feature_card, bg=COLORS["card"])
-        row.pack(fill="x", padx=12, pady=(0, 10))
-        feature_var = tk.StringVar()
-        selector = ttk.Combobox(row, textvariable=feature_var, state="readonly", width=30)
-        selector.pack(side="left", fill="x", expand=True)
+        # The list stays closed behind this field until it is asked for.
+        row_height, row_font = row_look(dialog)
+        field = tk.Frame(
+            feature_card, name="feature_field", bg=COLORS["secondary"], takefocus=1, cursor="hand2",
+            height=row_height, highlightthickness=1,
+            highlightbackground=COLORS["border"], highlightcolor=COLORS["primary"],
+        )
+        field.pack(fill="x", padx=12, pady=(0, 6))
+        field.pack_propagate(False)
+        arrow = tk.Label(field, bg=COLORS["secondary"], fg=COLORS["fg"], font=row_font)
+        arrow.pack(side="right", padx=12)  # first, so a long name can never push it out
+        chosen_label = tk.Label(field, anchor="w", bg=COLORS["secondary"], fg=COLORS["fg"], font=row_font)
+        chosen_label.pack(side="left", fill="both", expand=True, padx=12)
+        panel = tk.Frame(feature_card, bg=COLORS["card"])  # search, list and its options: packed when open
+        search_var = tk.StringVar(master=dialog)
+        search_row = search_entry(panel, search_var)
+        search_row.pack(fill="x", padx=4, pady=(0, 6))
         new_feature_var = tk.StringVar()
         new_feature_row = tk.Frame(feature_card, bg=COLORS["card"])
-        new_feature_row.pack(fill="x", padx=12, pady=(0, 10))
+        new_feature_row.pack(side="bottom", fill="x", padx=12, pady=(0, 10))
         tk.Label(
             new_feature_row,
             text="New feature",
@@ -2308,6 +2541,12 @@ class HivePlannerApp:
             bg=COLORS["secondary"],
             fg=COLORS["fg"],
         ).pack(side="left", fill="x", expand=True)
+        row = tk.Frame(feature_card, bg=COLORS["card"])
+        row.pack(side="bottom", fill="x", padx=12, pady=(0, 6))
+        options_row = tk.Frame(panel, bg=COLORS["card"])
+        options_row.pack(side="bottom", fill="x", padx=12, pady=(0, 6))
+        show_retired_var = tk.BooleanVar(master=dialog, value=False)
+        count_var = tk.StringVar(master=dialog)
 
         def feature_paths() -> RepoPaths | None:
             live_root = self._active_linked_root()
@@ -2315,6 +2554,130 @@ class HivePlannerApp:
 
         # Found ids belong to the project root they were scanned from.
         picker_scope = FeaturePickerScope()
+        view: dict = {"choices": [], "active": None, "listed": [], "retired": [], "selected": ""}
+        view.update(open=False, height=height)
+
+        def notes_for(names: list[str]) -> dict[str, str]:
+            notes: dict[str, str] = {}
+            for name in names:
+                if name == view["active"]:
+                    notes[name] = "active"
+                elif name in view["retired"]:
+                    notes[name] = "retired"
+                elif name in view["listed"]:
+                    notes[name] = "lane"
+                elif name in picker_scope.found:
+                    notes[name] = "found"
+            return notes
+
+        def update_buttons() -> None:
+            selected = view["selected"]
+            note = notes_for([selected]).get(selected, "")
+            text = f"{selected}   ({note})" if note else selected
+            chosen_label.configure(text=text or ("Choose a feature" if view["choices"] else "No features yet"))
+            arrow.configure(text="\u25b2" if view["open"] else "\u25bc")
+            retired = selected in view["retired"]
+            set_active_btn.configure(state="normal" if selected else "disabled")
+            retire_btn.configure(
+                text="Restore" if retired else "Retire",
+                state="normal" if selected and (retired or selected != view["active"]) else "disabled",
+            )
+
+        def select(name: str) -> None:
+            """A tap, Enter, or an arrow key: the buttons act on this one, and it carries the mark."""
+            view["selected"] = name
+            features_list.choose(name)
+            update_buttons()
+
+        def show_list(*_args, typed: bool = False) -> None:
+            """Put the names that match the search into the list. Reads nothing from disk."""
+            names = view["choices"]
+            if not show_retired_var.get():
+                names = visible_features(names, view["retired"], keep=view["active"])
+            query = search_var.get().strip()
+            found = matching(names, query)
+            if view["selected"] in found and not (typed and query):
+                selected = view["selected"]
+            elif query:
+                selected = found[0] if found else ""
+            else:
+                selected = feature_combobox_selection(found, view["active"])
+            view["selected"] = selected
+            features_list.empty_text = "No feature matches" if names else "No features yet"
+            features_list.set_items(found, chosen=selected, notes=notes_for(found))
+            hidden = sum(1 for name in view["choices"] if name in view["retired"] and name != view["active"])
+            shown = f"{len(found)} of {len(names)}" if query else f"{len(names)} features"
+            count_var.set(f"{shown}, {hidden} retired" if hidden else shown)
+            update_buttons()
+
+        def pick(name: str) -> None:
+            """A tap or Enter on a row chooses it and puts the list away."""
+            select(name)
+            set_open(False)
+
+        features_list = ChoiceList(panel, on_pick=pick, rows=6, hover=False)
+        features_list.pack(fill="both", expand=True, padx=12, pady=(0, 8))
+
+        def fit() -> None:
+            """Make the window as tall as what it now shows, without leaving its monitor."""
+            dialog.update_idletasks()
+            tall = view["height"] if view["open"] else dialog.winfo_reqheight()
+            least = min(settings_ui.px(dialog, 440), tall) if view["open"] else tall
+            dialog.minsize(least_width, least)
+            # The first time, the window has only its content's width; after that, keep what the person made it.
+            wide = dialog.winfo_width() if view.get("sized") else width
+            view["sized"] = True
+            place = ""
+            if dialog.winfo_ismapped():
+                _left, top, _right, bottom = screen_of(dialog)
+                over = dialog.winfo_rooty() + tall + 8 - bottom
+                if over > 0:
+                    place = f"+{dialog.winfo_x()}+{max(top, dialog.winfo_y() - over)}"
+            dialog.geometry(f"{wide}x{tall}{place}")
+
+        def set_open(shown: bool) -> None:
+            if shown == view["open"]:
+                return
+            view["open"] = shown
+            if shown:
+                panel.pack(fill="both", expand=True)
+                fit()
+                search_row.entry.focus_set()
+                # Once the window has grown the list has its real height, and the marked row can be shown.
+                dialog.after(100, lambda: features_list.winfo_exists() and features_list.see(features_list.cursor))
+            else:
+                view["height"] = max(dialog.winfo_height(), view["height"])
+                if search_var.get():  # setting it, even to the same, would scroll the list from where it was
+                    search_var.set("")  # the next opening starts from the whole list
+                panel.pack_forget()
+                fit()
+                field.focus_set()
+            update_buttons()
+
+        def toggle(_event=None) -> str:
+            if not touch_dragging():
+                set_open(not view["open"])
+            return "break"
+
+        def type_into_search(event) -> str | None:
+            if not event.char or not event.char.isprintable() or event.char == " ":
+                return None
+            set_open(True)
+            search_row.entry.insert("end", event.char)
+            return "break"
+
+        def close_list(_event=None) -> str | None:
+            if not view["open"]:
+                return None
+            set_open(False)
+            return "break"
+
+        for part in (field, arrow, chosen_label):
+            part.bind("<ButtonRelease-1>", toggle)
+        for sequence in ("<Return>", "<KP_Enter>", "<space>", "<Down>"):
+            field.bind(sequence, toggle)
+        field.bind("<Key>", type_into_search)
+        dialog.bind("<Escape>", close_list)
 
         def find_features() -> None:
             paths = feature_paths()
@@ -2334,60 +2697,84 @@ class HivePlannerApp:
             for c in candidates:
                 self._queue_home_log(f"Found feature '{c.feature}' in {c.source}")
             refresh_features()
+            set_open(True)  # what was found is in the list
 
         def refresh_features(repaint: bool = True) -> None:
             paths = feature_paths()
             picker_scope.sync(str(paths.root) if paths is not None else None)
-            if paths is None:
-                choices: list[str] = []
-                active: str | None = None
-            else:
+            choices: list[str] = []
+            active: str | None = None
+            listed: list[str] = []
+            retired: list[str] = []
+            if paths is not None:
                 try:
                     choices, active = feature_picker_snapshot(paths)
+                    listed = parse_active_features(paths)
+                    retired = retired_features(paths)
                 except (OSError, UnicodeError, ValueError, TypeError):
-                    choices = []
-                    active = None
-            choices = merge_feature_choices(choices, picker_scope.found)
-            prior_state = "readonly"
+                    choices, active, listed, retired = [], None, [], []
+            view.update(
+                choices=merge_feature_choices(choices, picker_scope.found),
+                active=active,
+                listed=listed,
+                retired=retired,
+            )
             try:
-                prior_state = str(selector.cget("state"))
-                selector.configure(state="normal")
-                selector.set("")
-                selector.configure(values=tuple(choices))
-                feature_var.set(feature_combobox_selection(choices, active))
+                show_list()
             except tk.TclError:
                 return
-            finally:
-                try:
-                    selector.configure(state=prior_state or "readonly")
-                except tk.TclError:
-                    pass
-            try:
-                set_active_btn.configure(state="normal" if choices else "disabled")
-            except tk.TclError:
-                pass
             if repaint:
                 # reload_config=False keeps unsaved Settings edits in memory.
                 self._refresh_home_dashboard(reload_config=False)
 
-        def set_active_feature() -> None:
-            selected = feature_var.get().strip()
+        def picked_paths() -> tuple[str, RepoPaths | None]:
+            """The selected feature and its project, or ("", None) when nothing safe can be written."""
+            selected = view["selected"]
             if not selected:
-                return
+                return "", None
             paths = feature_paths()
             if paths is None:
                 messagebox.showwarning("No project", "Link a workspace first (Projects tab).", parent=dialog)
-                return
+                return "", None
             if not picker_scope.owns(str(paths.root)):
-                # The dropdown was built for another project. Never write a stale choice.
+                # The list was built for another project. Never write a stale choice.
                 self._queue_home_log("Project changed while the Features dialog was open; list refreshed. Pick again.")
                 refresh_features()
+                return "", None
+            return selected, paths
+
+        def set_active_feature() -> None:
+            selected, paths = picked_paths()
+            if paths is None:
                 return
             result = set_project_active_feature(paths, selected)
             self._queue_home_log(
                 f"Feature '{selected}' {'selected' if result.repaired else 'not changed'}: {result.detail}"
             )
+            if result.repaired and selected in view["retired"]:
+                set_feature_retired(paths, selected, False)
+            if selected in parse_active_features(paths):
+                self._log_created_files(run_create_lane_files(paths.root, selected))
+            search_var.set("")
             refresh_features()
+            set_open(False)
+
+        def retire_or_restore() -> None:
+            selected, paths = picked_paths()
+            if paths is None:
+                return
+            at = features_list.items.index(selected) if selected in features_list.items else 0
+            top = features_list.canvas.canvasy(0)  # pixels: the list may get shorter
+            result = set_feature_retired(paths, selected, selected not in view["retired"])
+            self._queue_home_log(f"Feature '{selected}': {result.detail}")
+            if not result.repaired:
+                messagebox.showwarning("Not changed", f"{selected}: {result.detail}", parent=dialog)
+            refresh_features()
+            left = features_list.items
+            if result.repaired and left:
+                # Stay where the person was: pruning goes down the list one feature after another.
+                features_list.canvas.yview_moveto(top / (len(left) * features_list.row_height))
+                select(selected if selected in left else left[min(at, len(left) - 1)])
 
         def add_new_feature() -> None:
             selected = new_feature_var.get().strip()
@@ -2406,16 +2793,30 @@ class HivePlannerApp:
             self._queue_home_log(
                 f"Feature '{selected}' {'added' if result.repaired else 'not changed'}: {result.detail}"
             )
-            if result.repaired:
+            if selected in parse_active_features(paths):
+                self._log_created_files(run_create_lane_files(paths.root, selected))
+            restored = selected in view["retired"] and set_feature_retired(paths, selected, False).repaired
+            if restored:
+                self._queue_home_log(f"Feature '{selected}': restored")
+            if result.repaired or restored:
                 # Keep the typed name when nothing changed so the user can correct it.
                 new_feature_var.set("")
+                search_var.set("")  # a search left typed would hide the one just added
             refresh_features()
+            if (result.repaired or restored) and selected in features_list.items:
+                select(selected)
 
-        set_active_btn = secondary_button(
+        set_active_btn = primary_button(
             row,
             "Set active",
             set_active_feature,
-            tooltip="Add the selected feature lane to the project's active feature list.",
+            tooltip="Make the selected feature the project's first active lane.",
+        )
+        retire_btn = secondary_button(
+            row,
+            "Retire",
+            retire_or_restore,
+            tooltip="Hide the selected feature from the lists. Its files stay. Restore brings it back.",
         )
         secondary_button(
             new_feature_row,
@@ -2435,15 +2836,37 @@ class HivePlannerApp:
             refresh_features,
             tooltip="Reload active lanes from AGENTS.md and folders under docs/specs/.",
         )
+        tk.Checkbutton(
+            options_row,
+            text="Show retired",
+            variable=show_retired_var,
+            command=show_list,
+            bg=COLORS["card"],
+            fg=COLORS["fg"],
+            activebackground=COLORS["card"],
+            selectcolor=COLORS["card"],
+            font=FONT,
+        ).pack(side="left")
+        tk.Label(options_row, textvariable=count_var, bg=COLORS["card"], fg=COLORS["muted"], font=FONT_SUBTITLE).pack(
+            side="right"
+        )
+        bind_list_keys(search_row.entry, features_list, search_var, on_move=select)
+        search_var.trace_add("write", lambda *_a: show_list(typed=True))
         refresh_features(repaint=False)
-        action_row = tk.Frame(parent, bg=COLORS["bg"])
-        action_row.pack(fill="x", pady=(8, 0))
         secondary_button(
             action_row,
             "Close",
             dialog.destroy,
             tooltip="Close the feature list.",
         )
+        fit()
+
+        def focus_field() -> None:
+            if field.winfo_exists() and not view["open"]:
+                field.focus_force()
+
+        # A moment later: Windows activates the new window after this returns, and that drops an earlier request.
+        dialog.after(150, focus_field)
 
     def _home_action_command(self, action_id: str):
         # Home still shows these labels via HOME_ACTIONS: "Loop controls", "CodeSpec".
@@ -2705,171 +3128,17 @@ class HivePlannerApp:
             canvas.update_idletasks()
             canvas.yview_moveto(top)
 
-    LOOP_CONTROL_COMMANDS = {
-        "Bug hunt": ("Enable", "Check install"),
-        "CodeSpec": (
-            "Enable",
-            "Check pack",
-            "Status",
-            "Start",
-            "Handoff",
-            "Check",
-            "Accept",
-            "Commit",
-        ),
-        "Agnostic loop": (
-            "Enable",
-            "Check install",
-            "Rewards",
-            "Status",
-            "Arm",
-            "Begin",
-            "Review",
-            "Observe hit",
-            "Observe miss",
-            "Choose",
-        ),
-    }
-
-    # One sentence per command, shown when the pointer rests on Command.
-    CONTROLS_COMMAND_TIPS = {
-        "Bug hunt": {
-            "Enable": "Turns bug hunt on for this project. In the IDE chat, say bug hunt to find and fix bugs.",
-            "Check install": "Shows whether bug hunt is already turned on in this project.",
-        },
-        "CodeSpec": {
-            "Enable": "Turns CodeSpec on so this project can be coded from a finished spec.",
-            "Check pack": "Shows whether CodeSpec is turned on, and which pack it is using.",
-            "Status": "Shows whether this feature has a spec, a plan, and a task list, and is ready to code.",
-            "Start": "Starts coding the next task for the feature named below.",
-            "Handoff": "Writes the next instructions for the step this block is on.",
-            "Check": "Runs this project's build and tests, and records the result.",
-            "Accept": "Marks the latest result for the step this block is on.",
-            "Commit": "Saves the accepted work as a local git commit on this computer.",
-        },
-        "Agnostic loop": {
-            "Enable": "Turns the job picker on in this project.",
-            "Check install": "Shows whether the job picker is already turned on.",
-            "Rewards": "Lists the kinds of jobs this project can pick.",
-            "Status": "Shows which job is in progress and how far along it is.",
-            "Arm": "Sets the job type and how many times to repeat it.",
-            "Begin": "Starts the next repeat of the job you set.",
-            "Review": "Pauses the current job and saves the note below.",
-            "Observe hit": "Records that this job type worked, so it gets picked more often.",
-            "Observe miss": "Records that this job type did not work, so it gets picked less often.",
-            "Choose": "Picks the next job type from the open counts below.",
-        },
-    }
-
-    # One sentence per setting row.
-    CONTROLS_SETTING_TIPS = {
-        "fix_ceiling": "How many bug fixes to make before stopping. Enter a number from 1 to 200.",
-        "pause_seconds": "Seconds to wait between passes. The box starts at 10. Enter 0 to skip the wait. Clearing the box still means 10. The next pass still starts. A number above 0 cannot be skipped.",
-        "pack": "1-pack does the task in a single pass. 4-pack splits it into coding, checking, and review.",
-        "feature": "Which feature to code. Leave blank to use the feature already set for this project.",
-        "dirty": "Start even when other files in the project have uncommitted changes.",
-        "force": "Start anyway if the loop is stuck, or switch to this feature while another one is running.",
-        "overlap": "Starts even when this feature and the feature already in the loop declare the same files.",
-        "cap": "Allows another handoff after this loop has already handed off 10 times.",
-        "reward": "The job type to set or score, such as inspect or fill.",
-        "cycles": "How many times to repeat that job.",
-        "note": "A short note saved when you pause the current job.",
-        "open": "How many of each job are still open, such as inspect=4, fill=1. Blank means one of each.",
-        "sims": "How many trial picks to compare. 64 is usual.",
-        "horizon": "How many steps ahead to look when picking. 4 is usual.",
-        "seed": "A number that repeats the same pick. Leave blank for a new pick each time.",
-        "arm": "After a job is picked, set it to repeat for the number of cycles above.",
-    }
-
-    # One plain line per loop, shown under the Controls heading.
-    LOOP_SUMMARIES = (
-        ("Bug hunt", "Looks through the project for bugs and fixes them one at a time."),
-        ("CodeSpec", "Turns a finished spec and its task list into code, checking each step."),
-        ("Agnostic loop", "Chooses the next small job from a list of job types, then waits for your result."),
-    )
-
-    # Settings each Controls block shows. Keys match row ids built in _mount_controls_instance.
-    CONTROLS_LOOP_SETTINGS = {
-        "Bug hunt": ("fix_ceiling", "pause_seconds"),
-        "CodeSpec": ("pack", "feature", "dirty", "force", "overlap", "cap"),
-        "Agnostic loop": ("reward", "cycles", "note", "open", "sims", "horizon", "seed", "arm"),
-    }
-
-    @classmethod
-    def normalize_controls_loop(cls, raw: str) -> str | None:
-        """Map typed labels such as 'code spec' onto a Controls loop name."""
-        text = str(raw or "").strip()
-        if text in cls.LOOP_CONTROL_COMMANDS:
-            return text
-        key = "".join(ch for ch in text.lower() if ch.isalnum())
-        aliases = {
-            "codespec": "CodeSpec",
-            "implementationloop": "CodeSpec",
-            "implloop": "CodeSpec",
-            "bughunt": "Bug hunt",
-            "agnosticloop": "Agnostic loop",
-            "hiveloopkit": "Agnostic loop",
-        }
-        return aliases.get(key)
-
-    @classmethod
-    def controls_settings_for_loop(cls, loop: str) -> tuple[str, ...]:
-        """Settings that belong to this loop. Derived from the gates that loop already runs."""
-        return cls.CONTROLS_LOOP_SETTINGS.get(str(loop or ""), ())
-
-    @staticmethod
-    def can_remove_controls_instance(count: int) -> bool:
-        """The last loop block stays."""
-        return count > 1
-
     def _build_controls_tab(self, parent: tk.Frame) -> None:
+        from hive_planner.launcher.controls_deck import ControlsDeck
+
         body, canvas = self._scrollable_tab(parent)
         self._controls_canvas = canvas
-        panel = card(body)
-        card_title(panel, "Loop command — active repo")
-        tk.Label(
-            panel,
-            textvariable=self.controls_active_label,
-            wraplength=760,
-            justify="left",
-            bg=COLORS["card"],
-            fg=COLORS["muted"],
-            font=FONT,
-        ).pack(anchor="w", padx=12, pady=(0, 8))
-        tk.Label(
-            panel,
-            textvariable=self.controls_last,
-            wraplength=760,
-            justify="left",
-            bg=COLORS["card"],
-            fg=COLORS["fg"],
-            font=FONT,
-        ).pack(anchor="w", padx=12, pady=(0, 8))
-
-        add_row = tk.Frame(panel, bg=COLORS["card"])
-        add_row.pack(fill="x", padx=12, pady=(0, 4))
-        secondary_button(
-            add_row,
-            "+",
-            self._on_add_controls_instance,
-            tooltip="Add another loop for this same project. It starts folded.",
-        )
-        primary_button(
-            add_row,
-            "Install CodeSpec",
-            self._on_codespec_install_active_cursor,
-            tooltip="Installs CodeSpec on the IDE window in front, using this pack. Folds settings, then Enable.",
-        )
-        self._controls_instances_host = tk.Frame(panel, bg=COLORS["card"])
-        self._controls_instances_host.pack(fill="x", padx=8, pady=(0, 8))
-        if not getattr(self, "_controls_instances", None):
-            self._controls_instances = [self._new_controls_instance_vars()]
-        for inst in self._controls_instances:
-            self._mount_controls_instance(inst)
-        self._alias_primary_controls_instance()
-        self._refresh_controls_remove_buttons()
+        self._controls_deck = ControlsDeck(self, body)  # controls-cards: one button panel
 
         self._pager_card = self._pager_panel_for().build_controls(body)  # pager_system R110
+        self._pager_extras_host = tk.Frame(body, bg=COLORS["bg"])  # R123: the pagers of other project folders
+        self._pager_extras_host.pack(fill="x")
+        self._mount_pager_extras()
         self._sync_controls_for_active()
         responsive.wrap_fixed_labels(body)
         self._bind_page_wheel(body, canvas)
@@ -2886,13 +3155,187 @@ class HivePlannerApp:
         panel = getattr(self, "_pager_panel", None)
         if panel is None:
             panel = self._pager_panel = PagerPanel(self._pager_root, self._on_open_messages)
+            panel.add_block = self._on_add_pager  # R123: the first block has `+` and no `✕`
+            panel.all_roots = self._linked_pager_roots
+            panel.toggle_workspaces = self._on_toggle_workspaces
         return panel
+
+    # -- workspace switcher: flip the active repo from the pager's button row ---------------------------
+
+    def _workspace_entries(self) -> list[tuple[str, Path | None]]:
+        """(stored entry, folder it means) for every linked workspace, then the added pager folders."""
+        from hive_planner.launcher.service import linked_install_directory
+
+        entries: list[tuple[str, Path | None]] = []
+        for entry in getattr(getattr(self, "config", None), "recent_projects", []) or []:
+            if entry and entry.strip():
+                target, error = linked_install_directory(Path(entry))
+                entries.append((entry, None if error else target))
+        entries += [(f, Path(f)) for f in self.config.pager_folders]
+        return entries
+
+    def _on_toggle_workspaces(self, anchor=None) -> None:
+        from hive_planner.launcher.messages_window import open_messages
+        from hive_planner.launcher.workspace_switcher import WorkspaceSwitcher
+
+        switcher = getattr(self, "_workspace_switcher", None)
+        if switcher is None:
+            def messages(folder: Path):
+                active = self._pager_root()
+                if active is not None and normalize_project_path(active) == normalize_project_path(folder):
+                    return open_messages(self)
+                return open_messages(self, None, root_of=lambda here=folder: here if here.is_dir() else None)
+
+            switcher = self._workspace_switcher = WorkspaceSwitcher(
+                self.root, self._workspace_entries, self._pager_root, self._set_active_workspace, messages,
+                self._reset_workspaces)
+        switcher.toggle(anchor)
+
+    def _set_active_workspace(self, entry: str) -> None:
+        """Make a linked workspace the active one, the same way Open in IDE does, and have the pager follow."""
+        if normalize_project_path(self.config.active_project or "") == normalize_project_path(entry):
+            return
+        self.config.add_recent_project(Path(entry))  # do not load_config(): that drops unsaved Settings edits
+        save_config(self.config)
+        if self._dashboard_alive():
+            self._soft_refresh_dashboard(reload_config=False)
+        else:
+            self._sync_home_log_for_active()
+            self._sync_pending_memory_for_active()
+            self._sync_ci_report_for_active()
+        self._sync_controls_for_active()
+        panel = getattr(self, "_pager_panel", None)
+        if panel is not None:
+            panel.refresh(force=True)
+
+    def _reset_workspaces(self) -> str:
+        """Drop added pager blocks whose folder is gone or is now the active workspace; read the pagers again."""
+        active = self._pager_root()
+        drop = [f for f in list(self.config.pager_folders)
+                if not Path(f).is_dir() or (active is not None
+                                            and normalize_project_path(active) == normalize_project_path(f))]
+        for folder in drop:
+            self._on_remove_pager(folder)
+        for panel in [getattr(self, "_pager_panel", None), *self._pager_extra_panels().values()]:
+            if panel is not None:
+                panel.refresh(force=True)
+        return f"Removed {len(drop)} block(s)." if drop else "Nothing to remove; read again."
+
+    def _linked_pager_roots(self) -> list[Path]:
+        """Every linked project's folder (a workspace file means its folder), for the pager's global save."""
+        from hive_planner.launcher.service import linked_install_directory
+
+        roots: list[Path] = []
+        for entry in getattr(getattr(self, "config", None), "recent_projects", []) or []:
+            if not entry:
+                continue
+            target, error = linked_install_directory(Path(entry))
+            if not error and target is not None and target.is_dir():
+                roots.append(target)
+        return roots
 
     def _on_open_messages(self, key: str | None = None) -> None:
         """The Controls pager card's `Messages…`: a popup with the pager as a text-message chat (R111)."""
         from hive_planner.launcher.messages_window import open_messages
 
         open_messages(self, key)
+
+    def _pager_extra_panels(self) -> dict:
+        """Folder -> the panel of its added block. Kept across a rebuilt tab, so a fold stays folded."""
+        panels = getattr(self, "_pager_extra_panel_map", None)
+        if panels is None:
+            panels = self._pager_extra_panel_map = {}
+        return panels
+
+    def _mount_pager_extras(self) -> None:
+        """Draw the saved pager blocks (R123), in the order they were added."""
+        wanted = list(self.config.pager_folders)
+        panels = self._pager_extra_panels()
+        for gone in [folder for folder in panels if folder not in wanted]:
+            del panels[gone]
+        for folder in wanted:
+            self._mount_extra_pager(folder)
+
+    def _mount_extra_pager(self, folder: str, *, bind: bool = False):
+        """One added pager block for `folder`. It starts folded, reads only that folder, and opens its own Messages."""
+        from hive_planner.launcher.messages_window import open_messages
+        from hive_planner.launcher.pager_panel import PagerPanel
+
+        path = Path(folder)
+        panels = self._pager_extra_panels()
+        panel = panels.get(folder)
+        if panel is None:
+            def root_of(here: Path = path) -> Path | None:
+                return here if here.is_dir() else None
+
+            def messages(key=None, r=root_of, f=folder):
+                if r() is None:  # the folder is gone: there is no pager to message
+                    messagebox.showwarning("Pager", f"This folder is gone: {f}")
+                    return None
+                return open_messages(self, key, root_of=r)
+
+            panel = PagerPanel(root_of, messages)
+            panel.toggle_workspaces = self._on_toggle_workspaces
+            name = path.name or folder
+            panel.title = f"Pager — {name if len(name) <= 28 else name[:27] + '…'}"
+            panel.title_tip = folder
+            panel.no_root_text = f"This folder is gone: {folder}"
+            panel.remove_block = lambda f=folder: self._on_remove_pager(f)
+            panel.collapsed.set(True)
+            panels[folder] = panel
+        block = panel.build_controls(self._pager_extras_host)
+        if bind:  # a block added after the page was built: the page's wheel and label wrapping did not reach it
+            canvas = getattr(self, "_controls_canvas", None)
+            if canvas is not None:
+                try:
+                    bind_mousewheel(block, target=canvas)
+                    self._bind_page_wheel_children(block, canvas)
+                except tk.TclError:
+                    pass
+            responsive.wrap_fixed_labels(block)
+        return block
+
+    def _on_add_pager(self) -> None:
+        """`+` on the pager block: add the pager of another project folder (R123). It starts folded."""
+        picked = filedialog.askdirectory(title="Pick the project whose pager to add")
+        if not picked:
+            return
+        try:
+            folder = normalize_project_path(picked)
+        except (OSError, ValueError):
+            messagebox.showwarning("Pager", "That folder cannot be read.")
+            return
+        if not Path(folder).is_dir():
+            messagebox.showwarning("Pager", "That folder does not exist.")
+            return
+        active = self._pager_root()
+        if active is not None and normalize_project_path(active) == folder:
+            messagebox.showinfo("Pager", "That is the active project. The first pager already shows it.")
+            return
+        if folder in self.config.pager_folders:
+            messagebox.showinfo("Pager", "That project's pager is already on this page.")
+            return
+        if len(self.config.pager_folders) >= PAGER_FOLDERS_MAX:
+            messagebox.showwarning("Pager", f"The page holds at most {PAGER_FOLDERS_MAX} added pagers. Remove one first.")
+            return
+        self.config.pager_folders.append(folder)
+        save_config(self.config)
+        self._mount_extra_pager(folder, bind=True)
+
+    def _on_remove_pager(self, folder: str) -> None:
+        """`✕` on an added block: take it off the page. The project's own pager is not touched (R123)."""
+        panel = self._pager_extra_panels().pop(folder, None)
+        if folder in self.config.pager_folders:
+            self.config.pager_folders.remove(folder)
+            save_config(self.config)
+        block = getattr(panel, "controls_card", None)
+        if panel is not None:
+            panel.controls_card = None  # its refresh timer stops at the next beat
+        if block is not None:
+            try:
+                block.destroy()
+            except tk.TclError:
+                pass
 
     def _on_open_pager(self) -> None:
         """Home `Pager & clusters`: the Controls tab, scrolled to the pager card (R110)."""
@@ -2902,590 +3345,31 @@ class HivePlannerApp:
         if card_ is None or canvas is None:
             return
 
-        def scroll() -> None:
-            try:
-                body_h = max(1, card_.master.winfo_height())
-                canvas.yview_moveto(card_.winfo_y() / body_h)
-            except tk.TclError:
-                pass
-
-        canvas.after_idle(scroll)
+        self._scroll_to_card(card_, canvas)
         self._pager_panel_for().refresh(force=True)
 
-    def _new_controls_instance_vars(self) -> dict:
-        from hive_planner.bug_hunt import DEFAULT_ITERATIONS, DEFAULT_PAUSE_SECONDS
-        from hive_planner.implementation_loop import PACK_1
-
-        feature = self._active_feature_label() if hasattr(self, "_active_feature_label") else ""
-        return {
-            "loop": tk.StringVar(value="CodeSpec"),
-            "command": tk.StringVar(value="Status"),
-            "tab_name": tk.StringVar(value=""),
-            "tab_session": tk.StringVar(value=""),
-            "execute_outcome": tk.StringVar(value=""),
-            "bug_iterations": tk.StringVar(value=str(DEFAULT_ITERATIONS)),
-            "bug_pause": tk.StringVar(value=str(DEFAULT_PAUSE_SECONDS)),
-            "impl_pack": tk.StringVar(value=PACK_1),
-            "impl_feature": tk.StringVar(value="" if feature in ("", "—") else feature),
-            "impl_allow_dirty": tk.BooleanVar(value=False),
-            "impl_force_feature": tk.BooleanVar(value=False),
-            "impl_allow_overlap": tk.BooleanVar(value=False),
-            "impl_continue_cap": tk.BooleanVar(value=False),
-            "agn_reward": tk.StringVar(value="inspect"),
-            "agn_cycles": tk.StringVar(value="1"),
-            "agn_note": tk.StringVar(value=""),
-            "agn_open": tk.StringVar(value=""),
-            "agn_sims": tk.StringVar(value="64"),
-            "agn_horizon": tk.StringVar(value="4"),
-            "agn_seed": tk.StringVar(value=""),
-            "agn_arm_choose": tk.BooleanVar(value=False),
-            "collapsed": tk.BooleanVar(value=False),
-        }
-
-    def _alias_primary_controls_instance(self, inst: dict | None = None) -> None:
-        """Point the single-loop handlers at one block. Defaults to the first block."""
-        if inst is None:
-            instances = getattr(self, "_controls_instances", None) or []
-            if not instances:
+    def _scroll_to_card(self, card_: tk.Misc, canvas: tk.Canvas, passes: int = 25,
+                        left: tuple[int, int] | None = None) -> None:
+        """Put `card_` at the top of its page, again every few moments while the page is still being laid out: a
+        tab never shown yet has no size on the first try, and its rows settle after that. `left` is (where the
+        view was put, the page height then); a view that moved on an unchanged page was scrolled by the person,
+        and is left alone."""
+        try:
+            page_h = card_.master.winfo_height()
+            if left is not None and left[1] == page_h and int(canvas.canvasy(0)) != left[0]:
                 return
-            inst = instances[0]
-        self.controls_loop = inst["loop"]
-        self.controls_command = inst["command"]
-        self.controls_command_box = inst.get("command_box")
-        self.controls_bug_iterations = inst["bug_iterations"]
-        self.controls_bug_pause = inst["bug_pause"]
-        self.controls_impl_pack = inst["impl_pack"]
-        self.controls_impl_feature = inst["impl_feature"]
-        self.controls_impl_allow_dirty = inst["impl_allow_dirty"]
-        self.controls_impl_force_feature = inst["impl_force_feature"]
-        self.controls_impl_allow_overlap = inst["impl_allow_overlap"]
-        self.controls_impl_continue_cap = inst["impl_continue_cap"]
-        self.controls_agn_reward = inst["agn_reward"]
-        self.controls_agn_cycles = inst["agn_cycles"]
-        self.controls_agn_note = inst["agn_note"]
-        self.controls_agn_open = inst["agn_open"]
-        self.controls_agn_sims = inst["agn_sims"]
-        self.controls_agn_horizon = inst["agn_horizon"]
-        self.controls_agn_seed = inst["agn_seed"]
-        self.controls_agn_arm_choose = inst["agn_arm_choose"]
-
-    def _mount_controls_instance(self, inst: dict) -> None:
-        from hive_planner.implementation_loop import PACK_1, PACK_4
-
-        host = self._controls_instances_host
-        frame = tk.Frame(
-            host,
-            bg=COLORS["card"],
-            highlightbackground=COLORS["border"],
-            highlightthickness=1,
-        )
-        frame.pack(fill="x", padx=4, pady=6)
-        inst["frame"] = frame
-        if inst.get("collapsed") is None:
-            inst["collapsed"] = self._controls_collapsed_flag(False)
-
-        header = tk.Frame(frame, bg=COLORS["card"])
-        header.pack(fill="x", padx=8, pady=(8, 0))
-        loop_row = tk.Frame(header, bg=COLORS["card"])
-        loop_row.pack(fill="x")
-        inst["collapse_btn"] = secondary_button(
-            loop_row,
-            "▾",
-            lambda current=inst: self._on_toggle_controls_collapse(current),
-            tooltip="Fold or unfold the settings. Loop, Command, the tab name, Run, and Execute stay visible.",
-        )
-        loop_label = tk.Label(loop_row, text="Loop", width=10, anchor="w", bg=COLORS["card"], fg=COLORS["fg"], font=FONT)
-        loop_label.pack(side="left")
-        loop_box = ttk.Combobox(
-            loop_row,
-            textvariable=inst["loop"],
-            values=tuple(self.LOOP_CONTROL_COMMANDS),
-            state="normal",
-            width=18,
-        )
-        loop_box.pack(side="left", padx=(0, 8))
-        inst["loop_tips"] = attach_combobox_tooltip(loop_box, self.controls_loop_tip(inst["loop"].get()))
-        inst["_loop_last"] = self.normalize_controls_loop(str(inst["loop"].get())) or "CodeSpec"
-        loop_box.bind(
-            "<<ComboboxSelected>>",
-            lambda _event, current=inst: self._on_controls_instance_loop_changed(current),
-        )
-        loop_box.bind(
-            "<Return>",
-            lambda _event, current=inst: self._on_controls_instance_loop_changed(current),
-        )
-        loop_box.bind(
-            "<FocusOut>",
-            lambda _event, current=inst: self._on_controls_instance_loop_changed(current),
-        )
-        command_label = tk.Label(loop_row, text="Command", width=10, anchor="w", bg=COLORS["card"], fg=COLORS["fg"], font=FONT)
-        command_label.pack(side="left")
-        command_box = ttk.Combobox(
-            loop_row,
-            textvariable=inst["command"],
-            values=self.LOOP_CONTROL_COMMANDS.get(inst["loop"].get(), self.LOOP_CONTROL_COMMANDS["CodeSpec"]),
-            state="readonly",
-            width=18,
-        )
-        command_box.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        inst["command_box"] = command_box
-        inst["command_tips"] = attach_combobox_tooltip(
-            command_box,
-            self.controls_command_tip(inst["loop"].get(), inst["command"].get()),
-        )
-        command_box.bind(
-            "<<ComboboxSelected>>",
-            lambda _event, current=inst: self._refresh_controls_choice_tips(current),
-        )
-        responsive.Flow(
-            loop_row,
-            together=[(inst["collapse_btn"], loop_label, loop_box), (command_label, command_box)],
-            stretch=[command_box],
-        )
-        tab_row = tk.Frame(header, bg=COLORS["card"])
-        tab_row.pack(fill="x", pady=(4, 0))
-        inst["tab_row"] = tab_row
-        tab_label = tk.Label(
-            tab_row,
-            text="Chat",
-            width=6,
-            anchor="w",
-            bg=COLORS["card"],
-            fg=COLORS["fg"],
-            font=FONT,
-        )
-        tab_label.pack(side="left")
-        tip = ("Where Execute sends. Chats open in this project are listed by tab title. For another editor, "
-               "pick one of the New chat entries, or copy the command.")
-        attach_hover_tooltip(tab_label, tip)
-        if "tab_name" not in inst:
-            inst["tab_name"] = tk.StringVar(value="")
-        if "tab_session" not in inst:
-            inst["tab_session"] = tk.StringVar(value="")
-        tab_box = ttk.Combobox(
-            tab_row,
-            textvariable=inst["tab_name"],
-            state="readonly",
-            width=22,
-            postcommand=lambda current=inst: self._refresh_controls_chats(current),
-        )
-        tab_box.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        tab_box.bind(
-            "<<ComboboxSelected>>",
-            lambda _event, current=inst: self._on_controls_chat_picked(current),
-        )
-        inst["tab_box"] = tab_box
-        attach_combobox_tooltip(tab_box, tip)
-        responsive.Flow(tab_row, together=[(tab_label, tab_box)], stretch=[tab_box])
-        self._refresh_controls_chats(inst)
-        actions = tk.Frame(frame, bg=COLORS["card"])
-        actions.pack(fill="x", padx=8, pady=(4, 0))
-        inst["remove_btn"] = secondary_button(
-            actions,
-            "−",
-            lambda current=inst: self._on_remove_controls_instance(current),
-            tooltip="Remove this loop. One loop always stays.",
-        )
-        primary_button(
-            actions,
-            "Run",
-            lambda current=inst: self._on_controls_instance_run(current),
-            tooltip="Run the command selected above on the project at the top.",
-        )
-        primary_button(
-            actions,
-            "Execute",
-            lambda current=inst: self._on_controls_execute(current),
-            tooltip="Send this loop's start phrase to the chat picked above. The command above does not change the phrase.",
-        )
-        if "execute_outcome" not in inst:
-            inst["execute_outcome"] = tk.StringVar(value="")
-        outcome_label = tk.Label(
-            actions,
-            textvariable=inst["execute_outcome"],
-            bg=COLORS["card"],
-            fg=COLORS["fg"],
-            font=FONT,
-            anchor="w",
-            justify="left",
-        )
-        outcome_label.pack(side="left", padx=(8, 0))
-        responsive.wrap_to_width(outcome_label)
-        responsive.Flow(actions, stretch=[outcome_label], stretch_min=130)  # no narrower than the text wraps to
-        if "last" not in inst:
-            inst["last"] = tk.StringVar(value="")
-        last_label = tk.Label(
-            frame,
-            textvariable=inst["last"],
-            wraplength=720,
-            justify="left",
-            bg=COLORS["card"],
-            fg=COLORS["muted"],
-            font=FONT,
-        )
-        last_label.pack(anchor="w", fill="x", padx=12, pady=(4, 0))
-        inst["last_label"] = last_label
-        last_label.configure(anchor="w")
-        responsive.wrap_to_width(last_label)
-        inst["steps"] = tk.StringVar(value="")
-        steps_label = tk.Label(
-            frame,
-            textvariable=inst["steps"],
-            justify="left",
-            anchor="w",
-            bg=COLORS["card"],
-            fg=COLORS["fg"],
-            font=FONT,
-        )
-        inst["steps_label"] = steps_label
-        responsive.wrap_to_width(steps_label)
-
-        settings = tk.Frame(frame, bg=COLORS["card"])
-        settings.pack(fill="x", padx=4, pady=(0, 8))
-        inst["settings"] = settings
-        inst["rows"] = {
-            "fix_ceiling": self._controls_labeled_entry(
-                settings,
-                "Fix ceiling",
-                inst["bug_iterations"],
-                self.CONTROLS_SETTING_TIPS["fix_ceiling"],
-            ),
-            "pause_seconds": self._controls_labeled_entry(
-                settings,
-                "Pause seconds",
-                inst["bug_pause"],
-                self.CONTROLS_SETTING_TIPS["pause_seconds"],
-            ),
-            "pack": self._controls_pack_row(settings, inst["impl_pack"], [PACK_1, PACK_4]),
-            "feature": self._controls_labeled_entry(
-                settings,
-                "Feature id",
-                inst["impl_feature"],
-                self.CONTROLS_SETTING_TIPS["feature"],
-            ),
-            "dirty": self._controls_check_row(
-                settings,
-                "Allow dirty start",
-                inst["impl_allow_dirty"],
-                self.CONTROLS_SETTING_TIPS["dirty"],
-            ),
-            "force": self._controls_check_row(
-                settings,
-                "Force feature",
-                inst["impl_force_feature"],
-                self.CONTROLS_SETTING_TIPS["force"],
-            ),
-            "overlap": self._controls_check_row(
-                settings,
-                "Allow overlap",
-                inst["impl_allow_overlap"],
-                self.CONTROLS_SETTING_TIPS["overlap"],
-            ),
-            "cap": self._controls_check_row(
-                settings,
-                "Continue after cap",
-                inst["impl_continue_cap"],
-                self.CONTROLS_SETTING_TIPS["cap"],
-            ),
-            "reward": self._controls_labeled_entry(
-                settings,
-                "Reward",
-                inst["agn_reward"],
-                self.CONTROLS_SETTING_TIPS["reward"],
-            ),
-            "cycles": self._controls_labeled_entry(
-                settings,
-                "Cycles",
-                inst["agn_cycles"],
-                self.CONTROLS_SETTING_TIPS["cycles"],
-            ),
-            "note": self._controls_labeled_entry(
-                settings,
-                "Review note",
-                inst["agn_note"],
-                self.CONTROLS_SETTING_TIPS["note"],
-            ),
-            "open": self._controls_labeled_entry(
-                settings,
-                "Open counts",
-                inst["agn_open"],
-                self.CONTROLS_SETTING_TIPS["open"],
-            ),
-            "sims": self._controls_labeled_entry(
-                settings,
-                "Sims",
-                inst["agn_sims"],
-                self.CONTROLS_SETTING_TIPS["sims"],
-            ),
-            "horizon": self._controls_labeled_entry(
-                settings,
-                "Horizon",
-                inst["agn_horizon"],
-                self.CONTROLS_SETTING_TIPS["horizon"],
-            ),
-            "seed": self._controls_labeled_entry(
-                settings,
-                "Seed",
-                inst["agn_seed"],
-                self.CONTROLS_SETTING_TIPS["seed"],
-            ),
-            "arm": self._controls_check_row(
-                settings,
-                "Arm after choose",
-                inst["agn_arm_choose"],
-                self.CONTROLS_SETTING_TIPS["arm"],
-            ),
-        }
-        self._sync_controls_command_choices(inst)
-        self._apply_controls_instance_settings(inst)
-        self._apply_controls_collapse(inst)
-        try:
-            inst["impl_pack"].trace_add("write", lambda *_args, current=inst: self._refresh_codespec_steps(current))
-        except (tk.TclError, AttributeError):
-            pass
-        self._refresh_codespec_steps(inst)
-
-    def _controls_labeled_entry(self, parent, label: str, variable: tk.StringVar, tooltip: str) -> tk.Frame:
-        row = tk.Frame(parent, bg=COLORS["card"])
-        label_widget = tk.Label(row, text=label, width=16, anchor="w", bg=COLORS["card"], fg=COLORS["fg"], font=FONT)
-        label_widget.pack(side="left")
-        attach_hover_tooltip(label_widget, tooltip)
-        entry = tk.Entry(row, textvariable=variable, font=FONT, bg=COLORS["card"], fg=COLORS["fg"], **ENTRY_LOOK)
-        entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        attach_hover_tooltip(entry, tooltip)
-        return row
-
-    def _controls_choice_row(self, parent, label: str, variable: tk.StringVar, values: list[str], tooltip: str) -> tk.Frame:
-        row = tk.Frame(parent, bg=COLORS["card"])
-        label_widget = tk.Label(row, text=label, width=16, anchor="w", bg=COLORS["card"], fg=COLORS["fg"], font=FONT)
-        label_widget.pack(side="left")
-        attach_hover_tooltip(label_widget, tooltip)
-        box = ttk.Combobox(row, textvariable=variable, values=values, state="readonly", width=28)
-        box.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        attach_hover_tooltip(box, tooltip)
-        return row
-
-    def _controls_pack_row(self, parent, variable: tk.StringVar, values: list[str]) -> tk.Frame:
-        return self._controls_choice_row(
-            parent,
-            "Pack",
-            variable,
-            values,
-            self.CONTROLS_SETTING_TIPS["pack"],
-        )
-
-    def _controls_check_row(self, parent, text: str, variable: tk.BooleanVar, tooltip: str) -> tk.Frame:
-        row = tk.Frame(parent, bg=COLORS["card"])
-        box = tk.Checkbutton(
-            row,
-            text=text,
-            variable=variable,
-            bg=COLORS["card"],
-            fg=COLORS["fg"],
-            selectcolor=COLORS["card"],
-            activebackground=COLORS["card"],
-            font=FONT,
-        )
-        box.pack(side="left", padx=(0, 8))
-        attach_hover_tooltip(box, tooltip)
-        return row
-
-    def _apply_controls_instance_settings(self, inst: dict) -> None:
-        if self.controls_instance_collapsed(inst):
-            for row in (inst.get("rows") or {}).values():
-                if row is not None:
-                    row.pack_forget()
-            return
-        visible = set(self.controls_settings_for_loop(str(inst["loop"].get())))
-        order = (
-            "fix_ceiling",
-            "pause_seconds",
-            "pack",
-            "feature",
-            "dirty",
-            "force",
-            "overlap",
-            "cap",
-            "reward",
-            "cycles",
-            "note",
-            "open",
-            "sims",
-            "horizon",
-            "seed",
-            "arm",
-        )
-        for key in order:
-            row = inst["rows"].get(key)
-            if row is None:
-                continue
-            if key in visible:
-                row.pack(fill="x", padx=8, pady=3)
-            else:
-                row.pack_forget()
-
-    @staticmethod
-    def added_controls_block_collapsed() -> bool:
-        """Blocks created with + start collapsed so extra loops do not fill the tab."""
-        return True
-
-    @staticmethod
-    def controls_instance_collapsed(inst: dict) -> bool:
-        var = inst.get("collapsed")
-        if var is None:
-            return False
-        try:
-            return bool(var.get())
+            left = None
+            if canvas.winfo_height() > 1:
+                flush = getattr(canvas, "_hive_flush_scroll_layout", None)
+                if flush is not None:
+                    flush()
+                page_h = max(1, card_.master.winfo_height())
+                canvas.yview_moveto(card_.winfo_y() / page_h)
+                left = (int(canvas.canvasy(0)), page_h)
         except tk.TclError:
-            return False
-
-    @staticmethod
-    def _controls_collapsed_flag(value: bool):
-        try:
-            return tk.BooleanVar(value=bool(value))
-        except (tk.TclError, RuntimeError):
-            class _Flag:
-                def __init__(self, current: bool) -> None:
-                    self._value = bool(current)
-
-                def get(self) -> bool:
-                    return self._value
-
-                def set(self, current: bool) -> None:
-                    self._value = bool(current)
-
-            return _Flag(value)
-
-    def _apply_controls_collapse(self, inst: dict) -> None:
-        collapsed = self.controls_instance_collapsed(inst)
-        settings = inst.get("settings")
-        last_label = inst.get("last_label")
-        steps_label = inst.get("steps_label")
-        button = inst.get("collapse_btn")
-        if button is not None:
-            try:
-                button.configure(text="▸" if collapsed else "▾")
-            except tk.TclError:
-                pass
-        try:
-            if collapsed:
-                if settings is not None:
-                    settings.pack_forget()
-                if last_label is not None:
-                    last_label.pack_forget()
-                if steps_label is not None:
-                    steps_label.pack_forget()
-                return
-            if last_label is not None:
-                last_label.pack(anchor="w", fill="x", padx=12, pady=(4, 0))
-            if settings is not None:
-                settings.pack(fill="x", padx=4, pady=(0, 8))
-        except tk.TclError:
-            return
-        self._apply_controls_instance_settings(inst)
-        self._refresh_codespec_steps(inst)
-
-    def _on_toggle_controls_collapse(self, inst: dict) -> None:
-        var = inst.get("collapsed")
-        if var is None:
-            # Missing flag means the block is drawn expanded.
-            inst["collapsed"] = self._controls_collapsed_flag(False)
-            var = inst["collapsed"]
-        try:
-            var.set(not bool(var.get()))
-        except tk.TclError:
-            return
-        self._apply_controls_collapse(inst)
-
-    def _set_controls_instance_collapsed(self, inst: dict, collapsed: bool) -> None:
-        var = inst.get("collapsed")
-        if var is None:
-            inst["collapsed"] = self._controls_collapsed_flag(collapsed)
-        else:
-            try:
-                var.set(collapsed)
-            except tk.TclError:
-                return
-        self._apply_controls_collapse(inst)
-
-    def _on_add_controls_instance(self) -> None:
-        inst = self._new_controls_instance_vars()
-        try:
-            inst["collapsed"].set(self.added_controls_block_collapsed())
-        except tk.TclError:
-            inst["collapsed"] = self._controls_collapsed_flag(
-                self.added_controls_block_collapsed()
-            )
-        if getattr(self, "_controls_instances", None) is None:
-            self._controls_instances = []
-        self._controls_instances.append(inst)
-        self._mount_controls_instance(inst)
-        self._bind_controls_instance_wheel(inst)
-        self._refresh_controls_remove_buttons()
-
-    def _on_remove_controls_instance(self, inst: dict) -> None:
-        instances = getattr(self, "_controls_instances", None) or []
-        if not self.can_remove_controls_instance(len(instances)):
-            return
-        if inst not in instances:
-            return
-        instances.remove(inst)
-        frame = inst.get("frame")
-        if frame is not None:
-            try:
-                frame.destroy()
-            except tk.TclError:
-                pass
-        self._alias_primary_controls_instance()
-        self._refresh_controls_remove_buttons()
-
-    def _refresh_controls_remove_buttons(self) -> None:
-        instances = getattr(self, "_controls_instances", None) or []
-        allow = self.can_remove_controls_instance(len(instances))
-        for inst in instances:
-            button = inst.get("remove_btn")
-            if button is None:
-                continue
-            try:
-                button.configure(state="normal" if allow else "disabled")
-            except tk.TclError:
-                pass
-
-    def _bind_controls_instance_wheel(self, inst: dict) -> None:
-        """Added blocks are created after the page wheel bind, so bind them too."""
-        canvas = getattr(self, "_controls_canvas", None)
-        frame = inst.get("frame")
-        if canvas is None or frame is None:
-            return
-        try:
-            bind_mousewheel(frame, target=canvas)
-            self._bind_page_wheel_children(frame, canvas)
-        except tk.TclError:
-            return
-
-    def _on_controls_instance_loop_changed(self, inst: dict) -> None:
-        raw = ""
-        try:
-            raw = str(inst["loop"].get())
-        except (tk.TclError, KeyError, AttributeError):
-            raw = ""
-        name = self.normalize_controls_loop(raw)
-        previous = str(inst.get("_loop_last") or "CodeSpec")
-        chosen = name or previous
-        if chosen != raw:
-            try:
-                inst["loop"].set(chosen)
-            except (tk.TclError, KeyError, AttributeError):
-                pass
-        inst["_loop_last"] = chosen
-        self._sync_controls_command_choices(inst)
-        # Opening is for the switch onto Bug hunt. A later focus loss must not
-        # unfold a block the user has folded again.
-        if chosen == "Bug hunt" and previous != "Bug hunt":
-            self._set_controls_instance_collapsed(inst, False)
-        else:
-            self._apply_controls_instance_settings(inst)
-        self._refresh_codespec_steps(inst)
+            return  # the page was rebuilt
+        if passes > 1:
+            self.root.after(60, lambda: self._scroll_to_card(card_, canvas, passes - 1, left))
 
     def _show_execute_outcome(self, inst: dict, outcome: str, detail: str = "") -> None:
         from hive_planner.launcher.chat_target import outcome_text
@@ -3532,46 +3416,6 @@ class HivePlannerApp:
             unique = f"{label} [{number}]"
         choices[unique] = target
 
-    def _refresh_controls_chats(self, inst: dict) -> None:
-        """Fill the Chat list: the chats open in the active project right now, other agents on its pager,
-        then the fallbacks for editors whose chats cannot be written into."""
-        from hive_planner import pager, pager_onboard
-        from hive_planner.launcher import ide_targets
-        from hive_planner.launcher.claude_chat_delivery import other_agents
-
-        box = inst.get("tab_box")
-        if box is None:
-            return
-        repo = self._codespec_project_root()
-        try:
-            chats = pager_onboard.open_chats(repo) if repo is not None else []
-        except (pager.PagerError, OSError) as exc:
-            chats = []
-            self._write_block_last(f"Cannot list chats: {exc}", inst)
-        choices = self.controls_chat_choices(chats)
-        if repo is not None:
-            try:
-                extra = other_agents(repo)
-            except (pager.PagerError, OSError):
-                extra = {}  # the chat listing above has already said what is wrong with the pager
-            for label, target in {**extra, **ide_targets.choices()}.items():
-                self.add_chat_choice(choices, label, target)
-        inst["tab_choices"] = choices
-        try:
-            box.configure(values=list(choices))
-            picked = inst["tab_session"].get()
-            label = next((text for text, session in choices.items() if session == picked), None)
-            if label is not None:
-                inst["tab_name"].set(label)  # the tab may have been renamed since it was picked
-            elif picked:
-                # the picked chat is gone: show nothing, so a new chat with the same title does not look picked
-                inst["tab_name"].set("")
-        except tk.TclError:
-            pass
-
-    def _on_controls_chat_picked(self, inst: dict) -> None:
-        inst["tab_session"].set(inst.get("tab_choices", {}).get(inst["tab_name"].get(), ""))
-
     def _offer_execute_hooks(self, inst: dict, repo: Path) -> bool:
         """A chat can only be woken when the project has the pager hooks. Offer to add them."""
         from hive_planner import pager, pager_onboard
@@ -3594,264 +3438,21 @@ class HivePlannerApp:
             return False
         return True
 
-    def _on_controls_execute(self, inst: dict) -> None:
-        from hive_planner.launcher.chat_target import EXECUTE_PHRASES, execute_controls
-        from hive_planner.launcher.claude_chat_delivery import ClaudeChatTarget
-        from hive_planner.launcher.service import linked_install_directory
-
-        if inst.get("_executing"):
-            return  # a second press while the first is waiting would send twice
-        link = self._require_active_link()
-        if link is None:
-            # The block still shows the last Execute result; a skipped submit
-            # must not keep "sent" (controls-execute US2).
-            self._show_execute_outcome(inst, "failed")
-            return
-        repo, error = linked_install_directory(link)
-        try:
-            loop = self.normalize_controls_loop(str(inst["loop"].get())) or ""
-        except (tk.TclError, KeyError, AttributeError, TypeError):
-            loop = ""
-        try:
-            picked = inst.get("tab_session")
-            session = str(picked.get()) if picked is not None else ""
-        except (tk.TclError, AttributeError, TypeError):
-            session = ""
-        if error or repo is None:
-            self._show_execute_outcome(inst, "failed", str(error or ""))
-            return
-        # only a Claude Code chat needs the hooks; the other entries hold a colon
-        if session and ":" not in session and not self._offer_execute_hooks(inst, repo):
-            return
-        origin = self._active_link_key()
-
-        def send(anyway: bool) -> None:
-            adapter = ClaudeChatTarget(anyway=anyway)
-            inst["_executing"] = True
-            self._show_execute_outcome(inst, "sending")
-
-            def work() -> dict:
-                # Reads chat logs and waits for pager file locks, so it runs off the window's thread.
-                try:
-                    return {"outcome": execute_controls(loop, session, repo, adapter)}
-                finally:
-                    inst["_executing"] = False
-
-            def done(result: dict) -> None:
-                if origin != self._active_link_key():
-                    return  # the block now shows another project
-                outcome = str(result.get("outcome") or "failed")
-                detail = adapter.reason or str(result.get("error") or "")
-                fallback = adapter.clipboard or EXECUTE_PHRASES.get(loop, "")
-                if outcome in ("copied", "failed") and fallback:
-                    said = self._copy_execute_phrase(fallback)  # says so if copying failed
-                    detail = said if outcome == "copied" else f"{detail} {said}".strip()
-                elif outcome == "opened":
-                    self._copy_execute_phrase(adapter.clipboard)  # in case the new chat did not appear
-                self._show_execute_outcome(inst, outcome, detail)
-                if adapter.loop_running and messagebox.askyesno(
-                    "Send anyway?",
-                    f"{adapter.reason}\n\nIf no chat is working on it any more, you can send it again. "
-                    "Send it to the picked chat anyway?",
-                    parent=self.root,
-                ):
-                    send(True)
-
-            self._run_bg(work, done)
-
-        send(False)
-
-    def _on_controls_instance_run(self, inst: dict) -> None:
-        self._alias_primary_controls_instance(inst)
-        if "last" not in inst:
-            inst["last"] = tk.StringVar(value="")
-        previous_target = getattr(self, "_controls_result_target", None)
-        previous_instance = getattr(self, "_controls_result_instance", None)
-        self._controls_result_target = inst["last"]
-        # Handlers close over this block before the alias returns to the first one.
-        self._controls_result_instance = inst
-        try:
-            self._on_controls_run()
-        finally:
-            self._controls_result_target = previous_target
-            self._controls_result_instance = previous_instance
-            self._alias_primary_controls_instance()
-
-    @classmethod
-    def controls_loop_summary(cls) -> str:
-        return "\n".join(f"{name} — {line}" for name, line in cls.LOOP_SUMMARIES)
-
-    @classmethod
-    def controls_loop_tip(cls, loop: str) -> str:
-        for name, line in cls.LOOP_SUMMARIES:
-            if name == loop:
-                return line
-        return "Which loop this block runs."
-
-    @classmethod
-    def controls_command_tip(cls, loop: str, command: str) -> str:
-        return cls.CONTROLS_COMMAND_TIPS.get(str(loop), {}).get(
-            str(command),
-            "Runs the command selected in this block.",
-        )
-
-    @staticmethod
-    def _set_tooltip_text(tips: list | None, text: str) -> None:
-        for tip in tips or []:
-            tip.text = text
-
-    def _controls_active_caption(self) -> str:
-        active = self.config.active_project or "No project linked. Open Projects and set an active folder."
-        return (
-            f"{self.controls_loop_summary()}\n\n"
-            "Each block is one loop with its own settings. "
-            "Use + to keep another loop beside it. "
-            "Every block runs on:\n"
-            f"{active}"
-        )
-
     def _sync_controls_for_active(self) -> None:
         """Keep Controls pointed at the live active repo after a project switch."""
-        if hasattr(self, "controls_active_label"):
-            self.controls_active_label.set(self._controls_active_caption())
-        self._refresh_all_codespec_steps()
-        key = self._active_link_key()
-        last = getattr(self, "_controls_link_key", None)
-        if last == key:
-            return
-        self._controls_link_key = key
-        if hasattr(self, "controls_last"):
-            self.controls_last.set(
-                "Pick the active project on Projects, then use these controls."
-            )
-        feature = self._active_feature_label() if key else ""
-        value = "" if feature == "—" else feature
-        if hasattr(self, "controls_impl_feature"):
-            self.controls_impl_feature.set(value)
-        for inst in getattr(self, "_controls_instances", None) or []:
-            var = inst.get("impl_feature")
-            if var is not None and var is not getattr(self, "controls_impl_feature", None):
-                var.set(value)
-            last = inst.get("last")
-            if last is not None:
-                try:
-                    last.set("")
-                except tk.TclError:
-                    pass
-            shown = inst.get("execute_outcome")
-            if shown is not None:
-                try:
-                    shown.set("")
-                except tk.TclError:
-                    pass
-            if inst.get("tab_box") is not None:  # the picked chat belongs to the project just left
-                try:
-                    inst["tab_name"].set("")
-                    inst["tab_session"].set("")
-                except (tk.TclError, KeyError):
-                    pass
-                self._refresh_controls_chats(inst)
-
-    def _sync_controls_command_choices(self, inst: dict | None = None) -> None:
-        if inst is None:
-            loop = str(self.controls_loop.get() if hasattr(self, "controls_loop") else "CodeSpec")
-            choices = self.LOOP_CONTROL_COMMANDS.get(loop) or self.LOOP_CONTROL_COMMANDS["CodeSpec"]
-            box = getattr(self, "controls_command_box", None)
-            command = getattr(self, "controls_command", None)
-        else:
-            loop = str(inst["loop"].get())
-            choices = self.LOOP_CONTROL_COMMANDS.get(loop) or self.LOOP_CONTROL_COMMANDS["CodeSpec"]
-            box = inst.get("command_box")
-            command = inst.get("command")
-        if box is not None:
-            try:
-                box.configure(values=choices)
-            except tk.TclError:
-                pass
-        if command is not None and str(command.get()) not in choices:
-            command.set(choices[0])
-        if inst is not None:
-            self._refresh_controls_choice_tips(inst)
-
-    def _refresh_controls_choice_tips(self, inst: dict) -> None:
-        try:
-            loop = str(inst["loop"].get())
-            command = str(inst["command"].get())
-        except (tk.TclError, KeyError, AttributeError):
-            return
-        self._set_tooltip_text(inst.get("loop_tips"), self.controls_loop_tip(loop))
-        self._set_tooltip_text(inst.get("command_tips"), self.controls_command_tip(loop, command))
-
-    def _on_controls_loop_changed(self, _event=None) -> None:
-        self._sync_controls_command_choices()
-
-    @staticmethod
-    def codespec_block_needed(loop_names: list[str]) -> bool:
-        """Add a CodeSpec block only when other loops are already on the tab."""
-        names = [str(name) for name in loop_names]
-        return bool(names) and "CodeSpec" not in names
-
-    def _codespec_instance(self) -> dict | None:
-        for inst in getattr(self, "_controls_instances", None) or []:
-            try:
-                if str(inst["loop"].get()) == "CodeSpec":
-                    return inst
-            except (tk.TclError, KeyError, AttributeError):
-                continue
-        return None
+        deck = getattr(self, "_controls_deck", None)
+        if deck is not None and deck.frame.winfo_exists():
+            deck.sync()
 
     def _on_open_codespec(self) -> None:
-        """Home shortcut to CodeSpec. Loop controls still opens the same tab."""
-        host = getattr(self, "_controls_instances_host", None)
-        names: list[str] = []
-        for inst in getattr(self, "_controls_instances", None) or []:
-            try:
-                names.append(str(inst["loop"].get()))
-            except (tk.TclError, KeyError, AttributeError):
-                continue
-        if host is not None and self.codespec_block_needed(names):
-            try:
-                if host.winfo_exists():
-                    self._on_add_controls_instance()
-            except tk.TclError:
-                pass
+        """Home shortcut: Controls with the Code Spec block open."""
+        deck = getattr(self, "_controls_deck", None)
+        if deck is not None and deck.frame.winfo_exists():
+            deck.show_mode("spec")
         self._on_open_loop_controls()
-        root = getattr(self, "root", None)
-        if root is None:
-            return
-        try:
-            root.after_idle(self._reveal_codespec_block)
-        except tk.TclError:
-            return
-
-    def _reveal_codespec_block(self) -> None:
-        """Scroll Controls so the CodeSpec block is in view."""
         canvas = getattr(self, "_controls_canvas", None)
-        inst = self._codespec_instance()
-        if inst is not None:
-            self._set_controls_instance_collapsed(inst, False)
-        frame = None if inst is None else inst.get("frame")
-        if canvas is None or frame is None:
-            return
-        try:
-            if not canvas.winfo_exists() or not frame.winfo_exists():
-                return
-            flush = getattr(canvas, "_hive_flush_scroll_layout", None)
-            if flush is not None:
-                flush()
-            canvas.update_idletasks()
-            y = 0
-            widget = frame
-            while widget is not None and widget is not canvas:
-                y += widget.winfo_y()
-                widget = widget.master
-            bounds = canvas.bbox("all")
-            if not bounds:
-                return
-            height = max(bounds[3] - bounds[1], 1)
-            canvas.yview_moveto(min(1.0, max(0.0, y / height)))
-        except tk.TclError:
-            return
+        if canvas is not None and canvas.winfo_exists():
+            canvas.yview_moveto(0)
 
     def _on_open_loop_controls(self) -> None:
         notebook = self.notebook
@@ -3865,73 +3466,6 @@ class HivePlannerApp:
                     return
         except tk.TclError:
             return
-
-    @classmethod
-    def resolved_loop_command(cls, loop: str, command: str) -> tuple[str, str] | None:
-        loop_name = str(loop or "")
-        cmd = str(command or "")
-        choices = cls.LOOP_CONTROL_COMMANDS.get(loop_name)
-        if not choices or cmd not in choices:
-            return None
-        return loop_name, cmd
-
-    def _on_controls_run(self) -> None:
-        loop = str(self.controls_loop.get() if hasattr(self, "controls_loop") else "")
-        command = str(self.controls_command.get() if hasattr(self, "controls_command") else "")
-        canonical = self.normalize_controls_loop(loop)
-        if canonical:
-            loop = canonical
-            try:
-                if hasattr(self, "controls_loop"):
-                    self.controls_loop.set(canonical)
-            except tk.TclError:
-                pass
-        resolved = self.resolved_loop_command(loop, command)
-        if resolved is None:
-            messagebox.showwarning(
-                "Loop command",
-                "Pick a loop and a command that belong together, then Run.",
-            )
-            self._sync_controls_command_choices()
-            return
-        loop, command = resolved
-        if loop == "Bug hunt":
-            if command == "Enable":
-                self._on_bug_hunt_install()
-            else:
-                self._on_bug_hunt_status()
-            return
-        if loop == "CodeSpec":
-            actions = {
-                "Enable": lambda: self._on_implementation_loop_install(from_controls=True),
-                "Check pack": self._on_implementation_loop_peek_pack,
-                "Status": lambda: self._on_implementation_loop_status(from_controls=True),
-                "Start": lambda: self._on_implementation_loop_start(from_controls=True),
-                "Handoff": lambda: self._on_implementation_loop_handoff(from_controls=True),
-                "Check": self._on_implementation_loop_check,
-                "Accept": lambda: self._on_implementation_loop_accept(from_controls=True),
-                "Commit": self._on_implementation_loop_commit,
-            }
-            handler = actions.get(command)
-            if handler:
-                handler()
-            return
-        if loop == "Agnostic loop":
-            actions = {
-                "Enable": self._on_agnostic_loop_install,
-                "Check install": self._on_agnostic_loop_peek,
-                "Rewards": self._on_agnostic_loop_rewards,
-                "Status": self._on_agnostic_loop_status,
-                "Arm": self._on_agnostic_loop_arm,
-                "Begin": self._on_agnostic_loop_begin,
-                "Review": self._on_agnostic_loop_review,
-                "Observe hit": lambda: self._on_agnostic_loop_observe(True),
-                "Observe miss": lambda: self._on_agnostic_loop_observe(False),
-                "Choose": self._on_agnostic_loop_choose,
-            }
-            handler = actions.get(command)
-            if handler:
-                handler()
 
     def _build_projects_tab(self, parent: tk.Frame) -> None:
         split = tk.PanedWindow(
@@ -4517,6 +4051,23 @@ class HivePlannerApp:
         self.voice_input_device_box.bind("<Return>", _save_voice_input_device)
         form.help("Leave blank to turn the microphone off.")
 
+        # R55b: how easily your voice cuts the model off.
+        _name, controls = form.field("Interrupting")
+        self.voice_interrupt_var = tk.StringVar(
+            value=self.voice_controller.status()["interrupt_sensitivity"].title()
+        )
+        self.voice_interrupt_box = ttk.Combobox(
+            controls, textvariable=self.voice_interrupt_var, values=["Off", "Low", "Normal", "High"], width=12, state="readonly"
+        )
+        self.voice_interrupt_box.pack(side="left")
+        self.voice_interrupt_box.bind(
+            "<<ComboboxSelected>>", lambda _e: self._on_voice_interrupt_selected(self.voice_interrupt_var.get())
+        )
+        form.help(
+            "How easily your voice stops the model. High suits a quiet mic; Low suits a noisy room. "
+            "Choose Off when you listen through a speaker, or the model cuts itself off."
+        )
+
         # GPU dropdown for the local Moshi server. Detected via nvidia-smi; "default" = CUDA device 0.
         _name, controls = form.field("Speech GPU")
         self._voice_gpus = list_gpus()
@@ -4531,6 +4082,26 @@ class HivePlannerApp:
         self.voice_gpu_box.pack(side="left")
         self.voice_gpu_box.bind("<<ComboboxSelected>>", lambda _e: self._on_voice_gpu_selected(self.voice_gpu_var.get()))
         form.help("The graphics card that runs speech.")
+
+        # R58: when the voice models may hold the cards.
+        prefs = self.voice_controller.gpu_prefs()
+        _name, controls = form.field("Load voice models")
+        self.voice_load_var = tk.StringVar(value=VOICE_LOAD_CHOICES[1 if prefs.keep_voice_ready else 0])
+        load_box = ttk.Combobox(
+            controls, textvariable=self.voice_load_var, values=list(VOICE_LOAD_CHOICES), width=26, state="readonly"
+        )
+        load_box.pack(side="left")
+        load_box.bind("<<ComboboxSelected>>", lambda _e: self._on_voice_gpu_prefs_selected())
+        form.help("Loading on the first mic press keeps the cards free until you talk; that first load takes minutes.")
+        _name, controls = form.field("Free the GPU when idle")
+        self.voice_idle_var = tk.StringVar(value=self._voice_idle_label(prefs.idle_unload_s))
+        idle_box = ttk.Combobox(
+            controls, textvariable=self.voice_idle_var, values=list(VOICE_IDLE_LABELS), width=26, state="readonly"
+        )
+        idle_box.pack(side="left")
+        idle_box.bind("<<ComboboxSelected>>", lambda _e: self._on_voice_gpu_prefs_selected())
+        secondary_button(controls, "Release GPUs now", self._voice_release_gpus).pack_configure(padx=(8, 0))
+        form.help("How long after the mic goes off the voice models are unloaded.")
 
         # Editable MCP allow-list (JSON object) and Moshi-RAG env (JSON object). Both go through the
         # controller's validated save. The RAG env starts blank: its values are secrets and are never shown.
@@ -4605,13 +4176,28 @@ class HivePlannerApp:
         except tk.TclError:
             return
         self._refresh_voice_input_device_widgets()
+        self._refresh_voice_interrupt_widget()
         self._refresh_voice_gpu_widgets()
+        self._refresh_voice_gpu_prefs_widgets()
         timeout_var = getattr(self, "voice_mcp_timeout_var", None)
         if timeout_var is not None:
             try:
                 timeout_var.set(str(self.voice_controller.status().get("mcp_timeout_s", 30.0)))
             except tk.TclError:
                 return
+
+    def _refresh_voice_gpu_prefs_widgets(self) -> None:
+        """R58: show the saved loading and idle settings for the active project."""
+        load_var = getattr(self, "voice_load_var", None)
+        idle_var = getattr(self, "voice_idle_var", None)
+        if load_var is None or idle_var is None:
+            return
+        prefs = self.voice_controller.gpu_prefs()
+        try:
+            load_var.set(VOICE_LOAD_CHOICES[1 if prefs.keep_voice_ready else 0])
+            idle_var.set(self._voice_idle_label(prefs.idle_unload_s))
+        except tk.TclError:
+            return
 
     def _refresh_voice_input_device_widgets(self) -> None:
         """T042c: reset the microphone dropdown to the saved config value for the active project."""
@@ -4644,6 +4230,22 @@ class HivePlannerApp:
         self._sync_voice_bot_card_for_active()
         if not result.ok:
             messagebox.showwarning("Microphone not saved", result.message)
+        return result
+
+    def _refresh_voice_interrupt_widget(self) -> None:
+        var = getattr(self, "voice_interrupt_var", None)
+        if var is None:
+            return
+        try:
+            var.set(self.voice_controller.status()["interrupt_sensitivity"].title())
+        except tk.TclError:
+            return
+
+    def _on_voice_interrupt_selected(self, label: str):
+        result = self.voice_controller.set_interrupt_sensitivity(label)
+        self._sync_voice_bot_card_for_active()
+        if not result.ok:
+            messagebox.showwarning("Setting not saved", result.message)
         return result
 
     def _refresh_voice_gpu_widgets(self) -> None:
@@ -4692,6 +4294,29 @@ class HivePlannerApp:
         head = label.split(":", 1)[0].strip()
         return int(head) if head.isdigit() else None
 
+    @staticmethod
+    def _voice_idle_label(seconds: int) -> str:
+        for label, value in VOICE_IDLE_LABELS.items():
+            if value == seconds:
+                return label
+        return f"After {seconds} seconds"
+
+    def _on_voice_gpu_prefs_selected(self) -> None:
+        label = self.voice_idle_var.get()
+        ok, message = self.voice_controller.set_gpu_prefs(
+            keep_voice_ready=self.voice_load_var.get() == VOICE_LOAD_CHOICES[1],
+            idle_unload_s=VOICE_IDLE_LABELS.get(label),
+        )
+        if not ok:
+            messagebox.showwarning("Setting not saved", message)
+
+    def _voice_release_gpus(self) -> None:
+        """R58: stopping the servers takes seconds, so it runs off the Tk thread."""
+        self._run_bg(
+            self.voice_controller.release_gpus,
+            lambda result: messagebox.showinfo("HIVE Voice bot", result[1], parent=self.root),
+        )
+
     def _on_voice_gpu_selected(self, label: str):
         """Settings GPU dropdown: save `gpu_index` through the controller, then re-read the card."""
         result = self.voice_controller.set_gpu_index(self._voice_gpu_index_from_label(label))
@@ -4713,6 +4338,7 @@ class HivePlannerApp:
                 f"Bridge: {'running' if s['bridge_running'] else 'not running'}",
                 f"stt_provider: {s['stt_provider'] or 'off (typed only)'}",
                 f"input_device: {s['input_device'] or 'off'}",
+                f"interrupt_sensitivity: {s['interrupt_sensitivity']}",
                 f"Speech GPU (gpu_index): {'default (CUDA device 0)' if s['gpu_index'] is None else s['gpu_index']}",
                 f"audio_enabled: {'on' if s['audio_enabled'] else 'off'}",
                 f"edits_enabled (config): {'on' if s['edits_enabled'] else 'off'}"
@@ -6338,203 +5964,6 @@ class HivePlannerApp:
             self._queue_home_log("Impact maps already up to date.")
         self._refresh_home_dashboard()
 
-    def _controls_bug_hunt_iterations(self) -> int | None:
-        from hive_planner.bug_hunt import (
-            MAX_ITERATIONS,
-            MIN_ITERATIONS,
-            BugHuntError,
-            parse_iterations,
-        )
-
-        raw = str(self.controls_bug_iterations.get() if hasattr(self, "controls_bug_iterations") else "").strip()
-        try:
-            return parse_iterations(raw)
-        except BugHuntError as exc:
-            detail = str(exc).replace("iterations", "the fix ceiling")
-            messagebox.showwarning(
-                "Fix ceiling",
-                f"{detail}. Enter a whole number from {MIN_ITERATIONS} to {MAX_ITERATIONS}.",
-            )
-            return None
-
-    def _controls_bug_hunt_pause(self) -> int | None:
-        from hive_planner.bug_hunt import BugHuntError, parse_pause_seconds
-
-        raw = str(self.controls_bug_pause.get() if hasattr(self, "controls_bug_pause") else "").strip()
-        try:
-            return parse_pause_seconds(raw)
-        except BugHuntError as exc:
-            messagebox.showwarning(
-                "Pause seconds",
-                f"Pause seconds: {exc}. The box starts at 10, and clearing it still means 10. Enter 0 to skip the wait.",
-            )
-            return None
-
-    def _on_bug_hunt_install(self) -> None:
-        if not self.config.active_project:
-            messagebox.showwarning("No project", "Link a workspace first.")
-            return
-        link = Path(self.config.active_project)
-        iterations = self._controls_bug_hunt_iterations()
-        if iterations is None:
-            return
-        pause = self._controls_bug_hunt_pause()
-        if pause is None:
-            return
-        self._start_home_action("Installing bug-hunt chat trigger…")
-        self._run_bg(
-            lambda r=link, n=iterations, p=pause: run_project_bug_hunt_install(
-                r, iterations=n, pause_seconds=p
-            ),
-            self._project_done_callback("Bug-hunt install", self._bind_controls_writer(self._bug_hunt_install_done)),
-        )
-
-    def _bug_hunt_install_done(self, result: dict, inst: dict | None = None) -> None:
-        if self._is_bg_error(result) or result.get("ok") is not True:
-            self._controls_action_failed(result, inst)
-            return
-        count = len(result.get("files_written") or [])
-        iterations = result.get("iterations", 50)
-        pause = result.get("pause_seconds", 10)
-        pause_note = "no wait" if pause == 0 else f"{pause}s pause"
-        files_note = f"{count} file(s)" if count else "already current"
-        message = (
-            f"Bug hunt enabled ({files_note}, {iterations} committed fixes, {pause_note}). "
-            "In any IDE chat on this project, say bug hunt — or hunt for bugs / start a bug hunt."
-        )
-        self._queue_home_log(message)
-        self._write_block_last(message, inst)
-        self._refresh_home_dashboard()
-
-    def _on_agnostic_loop_install(self) -> None:
-        if not self.config.active_project:
-            messagebox.showwarning("No project", "Link a workspace first.")
-            return
-        link = Path(self.config.active_project)
-        self._start_home_action("Installing hive-loop-kit…")
-        self._run_bg(
-            lambda r=link: run_project_agnostic_loop_install(r),
-            self._project_done_callback("Agnostic-loop install", self._bind_controls_writer(self._agnostic_loop_install_done)),
-        )
-
-    def _agnostic_loop_install_done(self, result: dict, inst: dict | None = None) -> None:
-        if self._is_bg_error(result) or result.get("ok") is not True:
-            self._controls_action_failed(result, inst)
-            return
-        count = len(result.get("files_written") or [])
-        message = (
-            f"Agnostic loop enabled ({count} file(s)). "
-            "Use Controls → Agnostic loop, or say agnostic loop / hive loop kit in the IDE chat."
-        )
-        self._queue_home_log(message)
-        self._write_block_last(message, inst)
-        self._refresh_home_dashboard()
-
-    def _codespec_controls_instance(self) -> dict | None:
-        for inst in getattr(self, "_controls_instances", None) or []:
-            try:
-                name = self.normalize_controls_loop(str(inst["loop"].get()))
-            except (tk.TclError, KeyError, AttributeError):
-                continue
-            if name == "CodeSpec":
-                return inst
-        return None
-
-    def _prepare_codespec_block_for_enable(self, inst: dict) -> None:
-        """Select CodeSpec, keep the pack, fold settings, then Enable. Compact does not write."""
-        try:
-            inst["loop"].set("CodeSpec")
-        except (tk.TclError, KeyError, AttributeError):
-            return
-        inst["_loop_last"] = "CodeSpec"
-        self._on_controls_instance_loop_changed(inst)
-        try:
-            inst["command"].set("Enable")
-        except (tk.TclError, KeyError, AttributeError):
-            pass
-        self._refresh_controls_choice_tips(inst)
-        self._set_controls_instance_collapsed(inst, True)
-
-    def _on_codespec_install_active_cursor(self) -> None:
-        found = detect_active_cursor_project(hive_active=self.config.active_project)
-        if found is None or not found.exists:
-            messagebox.showwarning(
-                "No IDE project",
-                "Could not find an IDE window or a recent workspace to install CodeSpec on.",
-            )
-            return
-        target = Path(found.path)
-        self.config.add_recent_project(target)
-        save_config(self.config)
-        prepare_linked_project_root(target, repair_agents=True)
-        self._sync_controls_for_active()
-        inst = self._codespec_controls_instance()
-        if inst is None:
-            inst = self._new_controls_instance_vars()
-            if getattr(self, "_controls_instances", None) is None:
-                self._controls_instances = []
-            self._controls_instances.append(inst)
-            if getattr(self, "_controls_instances_host", None) is not None:
-                self._mount_controls_instance(inst)
-        self._prepare_codespec_block_for_enable(inst)
-        self._on_controls_instance_run(inst)
-
-    def _on_implementation_loop_install(self, *, from_controls: bool = False) -> None:
-        if not self.config.active_project:
-            messagebox.showwarning("No project", "Link a workspace first.")
-            return
-        from hive_planner.implementation_loop import PACK_1, PACK_4
-
-        if from_controls and hasattr(self, "controls_impl_pack"):
-            pack = str(self.controls_impl_pack.get() or "").strip()
-        else:
-            pack = simpledialog.askstring(
-                "Implementation loop pack",
-                f"Pack ({PACK_1} or {PACK_4}):",
-                parent=self.root,
-            )
-            if not pack:
-                return
-            pack = pack.strip()
-        if pack not in (PACK_1, PACK_4):
-            messagebox.showwarning("Invalid pack", f"Use {PACK_1} or {PACK_4}.")
-            return
-        link = Path(self.config.active_project)
-        peek = peek_implementation_loop_pack(link)
-        if peek.get("ok") is not True:
-            messagebox.showwarning("No project", peek.get("error") or "Could not resolve the linked project.")
-            return
-        existing = peek.get("pack")
-        force_pack = False
-        if existing and existing != pack:
-            if not messagebox.askyesno(
-                "Replace pack",
-                f"This project already has {existing}. Replace it with {pack}?",
-                parent=self.root,
-            ):
-                return
-            force_pack = True
-        self._start_home_action(f"Installing CodeSpec ({pack})…")
-        self._run_bg(
-            lambda r=link, p=pack, f=force_pack: run_project_implementation_loop_install(r, p, force_pack=f),
-            self._project_done_callback("Implementation loop install", self._bind_controls_writer(self._implementation_loop_install_done)),
-        )
-
-    def _implementation_loop_install_done(self, result: dict, inst: dict | None = None) -> None:
-        if self._is_bg_error(result) or result.get("ok") is not True:
-            self._controls_action_failed(result, inst)
-            return
-        count = len(result.get("files_written") or [])
-        pack = result.get("pack", "")
-        message = (
-            f"CodeSpec enabled ({pack}, {count} file(s)). "
-            "Use Controls → CodeSpec, or say code spec in the IDE chat."
-        )
-        self._queue_home_log(message)
-        self._write_block_last(message, inst)
-        self._refresh_home_dashboard()
-        self._refresh_all_codespec_steps()
-
     def _codespec_project_root(self) -> Path | None:
         """Folder the step list reads. Same folder Run uses when the link is a workspace file."""
         raw = getattr(getattr(self, "config", None), "active_project", None)
@@ -6547,172 +5976,11 @@ class HivePlannerApp:
             return None
         return target
 
-    def _refresh_all_codespec_steps(self, failed_step: str | None = None) -> None:
-        for inst in getattr(self, "_controls_instances", None) or []:
-            self._refresh_codespec_steps(inst, failed_step=failed_step)
-
-    def _refresh_codespec_steps(self, inst: dict, failed_step: str | None = None) -> None:
-        """Show this pack's step order, and mark the step that is running or stopped."""
-        from hive_planner.implementation_loop import codespec_progress_text
-
-        label = inst.get("steps_label")
-        variable = inst.get("steps")
-        if label is None or variable is None:
-            return
-        try:
-            loop_name = str(inst["loop"].get())
-        except (tk.TclError, KeyError, AttributeError):
-            return
-        try:
-            if loop_name != "CodeSpec":
-                label.pack_forget()
-                return
-        except tk.TclError:
-            return
-        try:
-            pack_hint = str(inst["impl_pack"].get() or "")
-        except (tk.TclError, KeyError, AttributeError):
-            pack_hint = ""
-        variable.set(
-            codespec_progress_text(
-                self._codespec_project_root(),
-                pack_hint,
-                failed_step=failed_step,
-            )
-        )
-        try:
-            if label.winfo_ismapped():
-                return
-            settings = inst.get("settings")
-            if settings is not None and int(settings.winfo_ismapped()):
-                label.pack(anchor="w", fill="x", padx=12, pady=(4, 4), before=settings)
-            else:
-                label.pack(anchor="w", fill="x", padx=12, pady=(4, 4))
-        except tk.TclError:
-            return
-
-    def _codespec_pack_hint(self, inst: dict | None = None) -> str:
-        source = inst if inst is not None else None
-        variable = None
-        if source is not None:
-            variable = source.get("impl_pack")
-        elif hasattr(self, "controls_impl_pack"):
-            variable = self.controls_impl_pack
-        if variable is None:
-            return ""
-        try:
-            return str(variable.get() or "")
-        except (tk.TclError, AttributeError):
-            return ""
-
-    def _codespec_failed_step(self, result: dict, inst: dict | None = None) -> str | None:
-        from hive_planner.implementation_loop import codespec_active_pack, codespec_gate_step
-
-        if result.get("ok") is True and not result.get("error") and str(result.get("blocked_reason") or "") not in {
-            "fail",
-            "needs-sign-off",
-        }:
-            return None
-        pack_hint = self._codespec_pack_hint(inst)
-        pack = codespec_active_pack(self._codespec_project_root(), pack_hint)
-        return codespec_gate_step(pack, str(result.get("action") or ""), str(result.get("role") or ""))
-
-    def _codespec_inferred_role(self, action: str) -> str:
-        from hive_planner.implementation_loop import codespec_role_for
-
-        pack_hint = ""
-        if hasattr(self, "controls_impl_pack"):
-            try:
-                pack_hint = str(self.controls_impl_pack.get() or "")
-            except tk.TclError:
-                pack_hint = ""
-        return codespec_role_for(self._codespec_project_root(), pack_hint, action)
-
     def _require_active_link(self) -> Path | None:
         if not self.config.active_project:
             messagebox.showwarning("No project", "Link a workspace first.")
             return None
         return Path(self.config.active_project)
-
-    def _ask_loop_feature(self) -> str | None:
-        initial = self._active_feature_label()
-        if initial == "—":
-            initial = ""
-        value = simpledialog.askstring(
-            "Implementation loop feature",
-            "Feature id (leave blank to use AGENTS.md Active feature):",
-            initialvalue=initial,
-            parent=self.root,
-        )
-        if value is None:
-            return None
-        return value.strip()
-
-    def _format_loop_gate(self, result: dict) -> str:
-        parts: list[str] = []
-        if "ready" in result:
-            parts.append(f"ready={result.get('ready')}")
-        for key in (
-            "ok",
-            "action",
-            "feature",
-            "task",
-            "current_task",
-            "role",
-            "next_role",
-            "round_trips",
-            "blocked_reason",
-            "commit",
-            "pr_url",
-            "pack",
-            "state_status",
-        ):
-            val = result.get(key)
-            if val not in (None, "", []):
-                parts.append(f"{key}={val}")
-        missing = result.get("missing") or []
-        if missing:
-            parts.append("missing=" + ", ".join(str(item) for item in missing))
-        dirty = result.get("dirty") or []
-        if dirty:
-            parts.append("dirty=" + ", ".join(str(item) for item in dirty))
-        for key in ("feature_scope", "related_dirty", "unrelated_dirty"):
-            values = result.get(key) or []
-            if values:
-                parts.append(key + "=" + ", ".join(str(item) for item in values))
-        for key in ("dirty_confidence", "dirty_confidence_tier", "dirty_auto_start"):
-            if key in result:
-                parts.append(f"{key}={result.get(key)}")
-        reasons = result.get("dirty_confidence_reasons") or []
-        if reasons:
-            parts.append("dirty_confidence_reasons=" + ", ".join(str(item) for item in reasons))
-        err = result.get("error")
-        if err and result.get("blocked_reason") != err:
-            parts.append(str(err))
-        detail = result.get("detail")
-        if detail and detail != err:
-            parts.append(str(detail))
-        if parts:
-            return "CodeSpec: " + "; ".join(parts)
-        return "CodeSpec: " + str(result)
-
-    def _bind_controls_writer(self, writer):
-        """Run a result writer against the block that started the command."""
-        inst = getattr(self, "_controls_result_instance", None)
-        return lambda result, bound=inst: writer(result, bound)
-
-    def _write_block_last(self, line: str, inst: dict | None = None) -> None:
-        wrote_block = False
-        if inst is not None:
-            last = inst.get("last")
-            if last is not None:
-                try:
-                    last.set(line)
-                    wrote_block = True
-                except tk.TclError:
-                    wrote_block = False
-        if not wrote_block:
-            self._set_controls_last(line)
 
     def _set_controls_last(self, text: str) -> None:
         if hasattr(self, "controls_last"):
@@ -6723,514 +5991,6 @@ class HivePlannerApp:
                 target.set(text)
             except tk.TclError:
                 pass
-
-    def _controls_action_failed(self, result, inst: dict | None = None) -> None:
-        line = self._result_detail(result)
-        self._queue_home_log(line)
-        self._write_block_last(line, inst)
-        self._refresh_home_dashboard()
-
-    def _finish_loop_gate(self, result: dict, inst: dict | None = None) -> None:
-        if inst is None:
-            self._log_loop_gate(result)
-            return
-        self._log_loop_gate(result, inst)
-
-    def _loop_gate_for_current_block(self):
-        """Keep the step mark on the block that started the command."""
-        inst = getattr(self, "_controls_result_instance", None)
-        return lambda result, bound=inst: self._log_loop_gate(result, bound)
-
-    def _log_loop_gate(self, result: dict, inst: dict | None = None) -> None:
-        line = self._format_loop_gate(result) if isinstance(result, dict) else self._result_detail(result)
-        self._queue_home_log(line)
-        self._write_block_last(line, inst)
-        self._refresh_home_dashboard()
-        failed = self._codespec_failed_step(result, inst) if isinstance(result, dict) else None
-        if inst is None:
-            self._refresh_all_codespec_steps(failed_step=failed)
-            return
-        self._refresh_codespec_steps(inst, failed_step=failed)
-        for other in getattr(self, "_controls_instances", None) or []:
-            if other is not inst:
-                self._refresh_codespec_steps(other)
-
-    def _controls_feature_value(self) -> str:
-        if hasattr(self, "controls_impl_feature"):
-            return str(self.controls_impl_feature.get() or "").strip()
-        return ""
-
-    def _on_implementation_loop_status(self, *, from_controls: bool = False) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        if from_controls:
-            feature = self._controls_feature_value()
-        else:
-            feature = self._ask_loop_feature()
-            if feature is None:
-                return
-        self._start_home_action("Checking CodeSpec status…")
-        self._run_bg(
-            lambda r=link, f=feature: run_project_implementation_loop_status(r, f or None),
-            self._project_done_callback("Implementation loop status", self._loop_gate_for_current_block()),
-        )
-
-    def _on_implementation_loop_start(self, *, from_controls: bool = False) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        if from_controls:
-            feature = self._controls_feature_value()
-            allow_dirty = bool(self.controls_impl_allow_dirty.get()) if hasattr(self, "controls_impl_allow_dirty") else False
-            force_feature = bool(self.controls_impl_force_feature.get()) if hasattr(self, "controls_impl_force_feature") else False
-            allow_overlap = bool(self.controls_impl_allow_overlap.get()) if hasattr(self, "controls_impl_allow_overlap") else False
-        else:
-            feature = self._ask_loop_feature()
-            if feature is None:
-                return
-            allow_dirty = False
-            force_feature = False
-            allow_overlap = False
-        self._run_loop_start(
-            link,
-            feature,
-            allow_dirty=allow_dirty,
-            force_feature=force_feature,
-            allow_overlap=allow_overlap,
-        )
-
-    def _run_loop_start(
-        self,
-        link: Path,
-        feature: str,
-        *,
-        allow_dirty: bool,
-        force_feature: bool,
-        allow_overlap: bool = False,
-        controls_instance: dict | None = None,
-    ) -> None:
-        if controls_instance is None:
-            controls_instance = getattr(self, "_controls_result_instance", None)
-        ctx = {
-            "link": link,
-            "feature": feature,
-            "allow_dirty": allow_dirty,
-            "force_feature": force_feature,
-            "allow_overlap": allow_overlap,
-            "controls_instance": controls_instance,
-        }
-        self._loop_start_ctx = ctx
-        self._start_home_action("Starting CodeSpec…")
-        self._run_bg(
-            lambda r=link, f=feature, d=allow_dirty, ff=force_feature, ov=allow_overlap: run_project_implementation_loop_start(
-                r,
-                f or None,
-                allow_dirty=d,
-                force_feature=ff,
-                allow_overlap=ov,
-            ),
-            self._project_done_callback(
-                "Implementation loop start",
-                lambda result, bound=ctx: self._implementation_loop_start_done(result, bound),
-            ),
-        )
-
-    def _implementation_loop_start_done(self, result: dict, ctx: dict | None = None) -> None:
-        if ctx is None:
-            ctx = getattr(self, "_loop_start_ctx", None) or {}
-        if self._is_bg_error(result) or result.get("ok") is not True:
-            err = str(result.get("error") or result.get("blocked_reason") or "")
-            if (
-                ("unrelated dirty" in err or "low-confidence dirty" in err)
-                and not ctx.get("allow_dirty")
-            ):
-                dirty = result.get("unrelated_dirty") or result.get("dirty") or []
-                related = result.get("related_dirty") or []
-                extra = ""
-                if related:
-                    extra += "\n\nFeature-scoped dirty files:\n" + "\n".join(
-                        str(path) for path in related[:12]
-                    )
-                    if len(related) > 12:
-                        extra += f"\n(+{len(related) - 12} more)"
-                if dirty:
-                    listed = "\n".join(str(path) for path in dirty[:12])
-                    if len(dirty) > 12:
-                        listed += f"\n(+{len(dirty) - 12} more)"
-                    extra += f"\n\nOther dirty files:\n{listed}"
-                if messagebox.askyesno(
-                    "Unrelated dirty files",
-                    "Unrelated dirty paths block start. Continue anyway (same as --allow-dirty)?"
-                    + extra,
-                    parent=self.root,
-                ):
-                    link = ctx.get("link")
-                    if link is not None:
-                        self._run_loop_start(
-                            link,
-                            ctx.get("feature") or "",
-                            allow_dirty=True,
-                            force_feature=bool(ctx.get("force_feature")),
-                            allow_overlap=bool(ctx.get("allow_overlap")),
-                            controls_instance=ctx.get("controls_instance"),
-                        )
-                        return
-            if ("loop is blocked" in err or "loop is running for" in err) and not ctx.get("force_feature"):
-                if messagebox.askyesno(
-                    "Force start",
-                    "The loop is blocked or already running for another feature. Force start (same as --force-feature)?",
-                    parent=self.root,
-                ):
-                    link = ctx.get("link")
-                    if link is not None:
-                        self._run_loop_start(
-                            link,
-                            ctx.get("feature") or "",
-                            allow_dirty=bool(ctx.get("allow_dirty")),
-                            force_feature=True,
-                            allow_overlap=bool(ctx.get("allow_overlap")),
-                            controls_instance=ctx.get("controls_instance"),
-                        )
-                        return
-            self._finish_loop_gate(result, ctx.get("controls_instance"))
-            return
-        self._finish_loop_gate(result, ctx.get("controls_instance"))
-
-    def _on_implementation_loop_handoff(self, *, from_controls: bool = False) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        role = self._codespec_inferred_role("handoff")
-        continue_after_cap = False
-        if from_controls and hasattr(self, "controls_impl_continue_cap"):
-            try:
-                continue_after_cap = bool(self.controls_impl_continue_cap.get())
-            except tk.TclError:
-                continue_after_cap = False
-        self._run_loop_handoff(link, role, continue_after_cap=continue_after_cap)
-
-    def _run_loop_handoff(
-        self,
-        link: Path,
-        role: str,
-        *,
-        continue_after_cap: bool,
-        controls_instance: dict | None = None,
-    ) -> None:
-        if controls_instance is None:
-            controls_instance = getattr(self, "_controls_result_instance", None)
-        ctx = {
-            "link": link,
-            "role": role,
-            "continue_after_cap": continue_after_cap,
-            "controls_instance": controls_instance,
-        }
-        self._loop_handoff_ctx = ctx
-        self._start_home_action(f"Writing CodeSpec handoff ({role})…")
-        self._run_bg(
-            lambda r=link, n=role, c=continue_after_cap: run_project_implementation_loop_handoff(
-                r,
-                n,
-                continue_after_cap=c,
-            ),
-            self._project_done_callback(
-                "Implementation loop handoff",
-                lambda result, bound=ctx: self._implementation_loop_handoff_done(result, bound),
-            ),
-        )
-
-    def _implementation_loop_handoff_done(self, result: dict, ctx: dict | None = None) -> None:
-        if ctx is None:
-            ctx = getattr(self, "_loop_handoff_ctx", None) or {}
-        if self._is_bg_error(result) or result.get("ok") is not True:
-            err = str(result.get("error") or result.get("blocked_reason") or "")
-            if "continue-after-cap" in err and not ctx.get("continue_after_cap"):
-                if messagebox.askyesno(
-                    "Round-trip cap",
-                    "This slice has 10 round trips. Continue anyway (same as --continue-after-cap)?",
-                    parent=self.root,
-                ):
-                    link = ctx.get("link")
-                    role = ctx.get("role")
-                    if link is not None and role:
-                        self._run_loop_handoff(
-                            link,
-                            role,
-                            continue_after_cap=True,
-                            controls_instance=ctx.get("controls_instance"),
-                        )
-                        return
-            self._finish_loop_gate(result, ctx.get("controls_instance"))
-            return
-        self._finish_loop_gate(result, ctx.get("controls_instance"))
-
-    def _on_implementation_loop_check(self) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        self._start_home_action("Running CodeSpec check…")
-        self._run_bg(
-            lambda r=link: run_project_implementation_loop_check(r),
-            self._project_done_callback("Implementation loop check", self._loop_gate_for_current_block()),
-        )
-
-    def _on_implementation_loop_accept(self, *, from_controls: bool = False) -> None:
-        del from_controls
-        link = self._require_active_link()
-        if link is None:
-            return
-        role = self._codespec_inferred_role("accept")
-        self._start_home_action(f"Accepting CodeSpec result ({role})…")
-        self._run_bg(
-            lambda r=link, n=role: run_project_implementation_loop_accept(r, n),
-            self._project_done_callback("Implementation loop accept", self._loop_gate_for_current_block()),
-        )
-
-    def _on_implementation_loop_commit(self) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        self._start_home_action("Running CodeSpec commit…")
-        self._run_bg(
-            lambda r=link: run_project_implementation_loop_commit(r),
-            self._project_done_callback("Implementation loop commit", self._loop_gate_for_current_block()),
-        )
-
-    def _on_bug_hunt_status(self) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        self._start_home_action("Checking bug-hunt install…")
-        self._run_bg(
-            lambda r=link: peek_bug_hunt_status(r),
-            self._project_done_callback("Bug-hunt status", self._bind_controls_writer(self._log_controls_result)),
-        )
-
-    def _on_implementation_loop_peek_pack(self) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        self._start_home_action("Checking CodeSpec pack…")
-        self._run_bg(
-            lambda r=link: peek_implementation_loop_pack(r),
-            self._project_done_callback("Implementation loop pack", self._bind_controls_writer(self._log_controls_result)),
-        )
-
-    def _on_agnostic_loop_peek(self) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        self._start_home_action("Checking agnostic-loop install…")
-        self._run_bg(
-            lambda r=link: peek_agnostic_loop_status(r),
-            self._project_done_callback("Agnostic-loop install check", self._bind_controls_writer(self._log_controls_result)),
-        )
-
-    def _on_agnostic_loop_rewards(self) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        self._start_home_action("Listing agnostic-loop rewards…")
-        self._run_bg(
-            lambda r=link: run_project_agnostic_loop_rewards(r),
-            self._project_done_callback("Agnostic-loop rewards", self._bind_controls_writer(self._log_agnostic_gate)),
-        )
-
-    def _on_agnostic_loop_status(self) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        self._start_home_action("Reading agnostic-loop status…")
-        self._run_bg(
-            lambda r=link: run_project_agnostic_loop_status(r),
-            self._project_done_callback("Agnostic-loop status", self._bind_controls_writer(self._log_agnostic_gate)),
-        )
-
-    def _controls_positive_int(self, raw: str, label: str, default: int) -> int | None:
-        text = str(raw or "").strip()
-        if not text:
-            return default
-        try:
-            value = int(text)
-        except ValueError:
-            messagebox.showwarning(label, f"{label} must be a whole number.")
-            return None
-        if value < 1:
-            messagebox.showwarning(label, f"{label} must be at least 1.")
-            return None
-        return value
-
-    def _controls_agn_cycles(self) -> int | None:
-        raw = str(self.controls_agn_cycles.get() if hasattr(self, "controls_agn_cycles") else "1").strip() or "1"
-        try:
-            value = int(raw)
-        except ValueError:
-            messagebox.showwarning("Cycles", "Cycles must be a whole number.")
-            return None
-        if value < 1:
-            messagebox.showwarning("Cycles", "Cycles must be at least 1.")
-            return None
-        return value
-
-    def _on_agnostic_loop_arm(self) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        reward = str(self.controls_agn_reward.get() if hasattr(self, "controls_agn_reward") else "").strip()
-        if not reward:
-            messagebox.showwarning("Reward", "Enter a catalog reward name.")
-            return
-        cycles = self._controls_agn_cycles()
-        if cycles is None:
-            return
-        self._start_home_action(f"Arming agnostic-loop reward {reward}…")
-        self._run_bg(
-            lambda r=link, w=reward, n=cycles: run_project_agnostic_loop_arm(r, w, n),
-            self._project_done_callback("Agnostic-loop arm", self._bind_controls_writer(self._log_agnostic_gate)),
-        )
-
-    def _on_agnostic_loop_begin(self) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        self._start_home_action("Beginning agnostic-loop tick…")
-        self._run_bg(
-            lambda r=link: run_project_agnostic_loop_begin(r),
-            self._project_done_callback("Agnostic-loop begin", self._bind_controls_writer(self._log_agnostic_gate)),
-        )
-
-    def _on_agnostic_loop_review(self) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        note = str(self.controls_agn_note.get() if hasattr(self, "controls_agn_note") else "").strip()
-        if not note:
-            messagebox.showwarning("Review note", "Enter a review note.")
-            return
-        self._start_home_action("Writing agnostic-loop review…")
-        self._run_bg(
-            lambda r=link, n=note: run_project_agnostic_loop_review(r, n),
-            self._project_done_callback("Agnostic-loop review", self._bind_controls_writer(self._log_agnostic_gate)),
-        )
-
-    def _on_agnostic_loop_observe(self, hit: bool) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        reward = str(self.controls_agn_reward.get() if hasattr(self, "controls_agn_reward") else "").strip()
-        if not reward:
-            messagebox.showwarning("Reward", "Enter a catalog reward name.")
-            return
-        self._start_home_action("Recording agnostic-loop observation…")
-        self._run_bg(
-            lambda r=link, w=reward, h=hit: run_project_agnostic_loop_observe(r, w, h),
-            self._project_done_callback("Agnostic-loop observe", self._bind_controls_writer(self._log_agnostic_gate)),
-        )
-
-    def _on_agnostic_loop_choose(self) -> None:
-        link = self._require_active_link()
-        if link is None:
-            return
-        open_text = str(self.controls_agn_open.get() if hasattr(self, "controls_agn_open") else "").strip() or None
-        do_arm = bool(self.controls_agn_arm_choose.get()) if hasattr(self, "controls_agn_arm_choose") else False
-        cycles = 1
-        if do_arm:
-            parsed = self._controls_agn_cycles()
-            if parsed is None:
-                return
-            cycles = parsed
-        sims = self._controls_positive_int(
-            self.controls_agn_sims.get() if hasattr(self, "controls_agn_sims") else "64",
-            "Sims",
-            64,
-        )
-        if sims is None:
-            return
-        horizon = self._controls_positive_int(
-            self.controls_agn_horizon.get() if hasattr(self, "controls_agn_horizon") else "4",
-            "Horizon",
-            4,
-        )
-        if horizon is None:
-            return
-        seed_raw = str(self.controls_agn_seed.get() if hasattr(self, "controls_agn_seed") else "").strip()
-        seed: int | None = None
-        if seed_raw:
-            try:
-                seed = int(seed_raw)
-            except ValueError:
-                messagebox.showwarning("Seed", "Seed must be a whole number, or blank.")
-                return
-        self._start_home_action("Choosing agnostic-loop reward…")
-        self._run_bg(
-            lambda r=link, o=open_text, a=do_arm, n=cycles, s=sims, h=horizon, sd=seed: run_project_agnostic_loop_choose(
-                r, o, do_arm=a, cycles=n, sims=s, horizon=h, seed=sd
-            ),
-            self._project_done_callback("Agnostic-loop choose", self._bind_controls_writer(self._log_agnostic_gate)),
-        )
-
-    def _format_agnostic_gate(self, result: dict) -> str:
-        parts: list[str] = []
-        for key in (
-            "ok",
-            "action",
-            "reward",
-            "hook",
-            "hit",
-            "completed",
-            "max_cycles",
-            "blocked_reason",
-            "installed",
-            "pack",
-        ):
-            val = result.get(key)
-            if val not in (None, "", []):
-                parts.append(f"{key}={val}")
-        names = result.get("rewards") or []
-        if names:
-            parts.append("rewards=" + ", ".join(str(item) for item in names))
-        missing = result.get("missing") or []
-        if missing:
-            parts.append("missing=" + ", ".join(str(item) for item in missing))
-        err = result.get("error")
-        if err and "blocked_reason" not in (result or {}):
-            parts.append(str(err))
-        elif err and result.get("blocked_reason") != err:
-            parts.append(str(err))
-        if parts:
-            return "Agnostic loop: " + "; ".join(parts)
-        return "Agnostic loop: " + str(result)
-
-    def _log_agnostic_gate(self, result: dict, inst: dict | None = None) -> None:
-        line = self._format_agnostic_gate(result) if isinstance(result, dict) else self._result_detail(result)
-        self._queue_home_log(line)
-        self._write_block_last(line, inst)
-        self._refresh_home_dashboard()
-
-    def _log_controls_result(self, result: dict, inst: dict | None = None) -> None:
-        if isinstance(result, dict) and result.get("action", "").startswith("bug-hunt"):
-            installed = result.get("installed")
-            missing = result.get("missing") or []
-            if result.get("ok") is True and installed:
-                line = f"Bug hunt: installed in {result.get('root')}"
-            else:
-                line = "Bug hunt: " + (result.get("error") or ("missing " + ", ".join(str(item) for item in missing) if missing else self._result_detail(result)))
-        elif isinstance(result, dict) and result.get("action") == "agnostic-status":
-            missing = result.get("missing") or []
-            if result.get("ok") is True and result.get("installed"):
-                line = f"Agnostic loop: installed in {result.get('root')}"
-            else:
-                line = "Agnostic loop: " + (result.get("error") or ("missing " + ", ".join(str(item) for item in missing) if missing else self._result_detail(result)))
-        elif isinstance(result, dict) and "pack" in result:
-            line = f"CodeSpec pack: {result.get('pack') or 'not installed'}"
-            if result.get("error"):
-                line = f"CodeSpec pack: {result.get('error')}"
-        else:
-            line = self._result_detail(result)
-        self._queue_home_log(line)
-        self._write_block_last(line, inst)
-        self._refresh_home_dashboard()
 
     def _on_deploy_agent_handoff(self) -> None:
         root = self._active_linked_root()
@@ -8593,6 +7353,8 @@ class HivePlannerApp:
             return
         count = len(result.get("files_written", []))
         runtime = result.get("cl_runtime", "")
+        if result.get("added_loops"):
+            self._queue_home_log("Set up in this project: " + ", ".join(result["added_loops"]) + ".")
         if result.get("refresh_changed"):
             updated = result.get("files_written") or []
             kept = result.get("files_kept") or []
@@ -9550,6 +8312,8 @@ class HivePlannerApp:
         self.config.add_recent_project(target)
         save_config(self.config)
         _, repair = prepare_linked_project_root(target, repair_agents=True)
+        self._repair_opened_project(target)
+        state = summarize_bootstrap_state(bootstrap_target)
         self._queue_handoff_repair_warning(state)
         if notify:
             if state.hive_ready and bootstrap_target.is_dir():
@@ -9958,6 +8722,7 @@ class HivePlannerApp:
                 self._sync_ci_report_for_active()
                 if hasattr(self, "recent_list"):
                     self._populate_recent_list(prefer_path=root)
+        self._repair_opened_project(root)
         result = open_in_cursor(Path(root), config=self.config)
         if not result.get("ok"):
             messagebox.showerror("Open in IDE", result.get("error", "Failed to launch the IDE"))

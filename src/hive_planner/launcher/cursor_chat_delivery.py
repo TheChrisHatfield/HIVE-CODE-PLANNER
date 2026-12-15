@@ -24,6 +24,7 @@ PHRASE_COMMANDS = {
     "bug hunt": ".cursor/commands/bug-hunt.md",
     "code spec": ".cursor/commands/implementation-loop.md",
     "agnostic loop": ".cursor/commands/agnostic-loop.md",
+    "bug hunt light": ".hive/bug-hunt-light/RUN.md",
 }
 
 _WAIT_SECONDS = 10.0
@@ -184,14 +185,24 @@ def _busy_reason(repo: Path, phrase: str) -> str:
             words = str(state.get("current_task") or "").split()
             task = f" on task {words[0]}" if words else ""
             why = str(state.get("blocked_reason") or "").strip()
-            return f"CodeSpec is blocked{task}. {why[:300] or 'Pick Status and press Run for details.'}"
+            return f"CodeSpec is blocked{task}. {why[:300] or 'Open Controls to see it.'}"
     return f"The {phrase} loop is already running on this project."
 
 
-def _command_missing(repo: Path, phrase: str) -> bool:
-    rel = PHRASE_COMMANDS.get(phrase)
-    if rel is None:
+def command_rel(repo: Path, phrase: str) -> str:
+    """The file a chat reads for this loop. A bug hunt installed without Cursor has only its script."""
+    rel = PHRASE_COMMANDS[phrase]
+    script = ".hive/bug-hunt/AGENT_PROMPT.md"
+    if phrase == "bug hunt" and not (repo / rel).is_file() and (repo / script).is_file():
+        return script
+    return rel
+
+
+def _command_missing(repo: Path, phrase: str, *, by_path: bool = False) -> bool:
+    """``by_path``: the message names the file to read. A Cursor chat gets only the phrase."""
+    if phrase not in PHRASE_COMMANDS:
         return True
+    rel = command_rel(repo, phrase) if by_path else PHRASE_COMMANDS[phrase]
     return not (repo / rel).is_file()
 
 
@@ -318,7 +329,7 @@ class CursorChatTarget:
         if early:
             return self._stop(early, "Two chats share that title. Rename one.")
         if _command_missing(repo, phrase):
-            return self._stop("refused", "This loop is not enabled here. Pick Enable and press Run.")
+            return self._stop("refused", "This loop is not set up here. Open Controls and press Set up.")
         if _loop_in_progress(repo, phrase):
             return self._stop("already_generating", _busy_reason(repo, phrase))
         if _composer_status(self.db_path, composer_id) == "generating":

@@ -232,7 +232,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     browser_ext = sub.add_parser(
         "browser-ext",
-        help="Bundled ChatGPT Share to Markdown browser extension (Chromium browsers)",
+        help="Bundled Hive Chat Capture browser extension (Chromium browsers)",
     )
     browser_ext_sub = browser_ext.add_subparsers(dest="browser_ext_command", required=True)
     browser_ext_sub.add_parser("path", help="Print the bundled unpacked extension folder")
@@ -242,6 +242,19 @@ def _build_parser() -> argparse.ArgumentParser:
     browser_ext_sub.add_parser("install", help="Copy the unpacked extension to a folder").add_argument(
         "--to", required=True, help="Target folder (created or replaced)"
     )
+    browser_ext_sub.add_parser(
+        "pack-crx", help="Pack a signed .crx into a folder, to drag onto a browser's extensions page"
+    ).add_argument("--to", required=True, help="Destination folder for the .crx file")
+
+    chat_capture = sub.add_parser(
+        "chat-capture",
+        help="Receive chats sent by the Hive Chat Capture browser extension (loopback only)",
+    )
+    chat_capture_sub = chat_capture.add_subparsers(dest="chat_capture_command", required=True)
+    serve_parser = chat_capture_sub.add_parser(
+        "serve", help="Listen on 127.0.0.1 and save each capture into this project's context library"
+    )
+    serve_parser.add_argument("--no-ingest", action="store_true", help="Save captures without running ingest")
 
     init_parser = sub.add_parser(
         "init",
@@ -555,6 +568,15 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Print the script and do not write files",
     )
+    bug_hunt.add_argument(
+        "--host",
+        action="append",
+        choices=("cursor", "claude", "codex", "copilot", "manual", "all"),
+        help=(
+            "Editor or agent to install for; repeat for several. "
+            "Added to the ones already installed; with neither, cursor."
+        ),
+    )
     bug_hunt_commit = sub.add_parser(
         "bug-hunt-commit",
         help="Commit one bug-hunt fix without including unrelated edits in the same files",
@@ -598,7 +620,7 @@ def _build_parser() -> argparse.ArgumentParser:
     impl_start.add_argument(
         "--allow-dirty",
         action="store_true",
-        help="Continue despite unrelated dirty paths after the human chooses",
+        help="Continue despite unrelated dirty paths after the human chooses. Not needed when the feature's plan has a File targets table: that feature is locked to its own files",
     )
     impl_start.add_argument(
         "--force-feature",
@@ -659,9 +681,17 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     agn_sub.add_parser("rewards", help="List catalog reward ids")
     agn_sub.add_parser("status", help="Show cycle state and policy")
-    agn_arm = agn_sub.add_parser("arm", help="Point a paused sequence at a reward")
-    agn_arm.add_argument("--reward", required=True)
+    agn_arm = agn_sub.add_parser("arm", help="Set up one reward, or a list of steps")
+    agn_what = agn_arm.add_mutually_exclusive_group(required=True)
+    agn_what.add_argument("--reward")
+    agn_what.add_argument("--steps", help="Comma-separated step names, run in order")
     agn_arm.add_argument("--cycles", type=int, default=30)
+    agn_arm.add_argument("--rounds", type=int, default=1)
+    agn_arm.add_argument("--where", default="")
+    agn_arm.add_argument("--replace", action="store_true")
+    agn_stop = agn_sub.add_parser("stop", help="Begin nothing more")
+    agn_stop.add_argument("--abandon", action="store_true")
+    agn_sub.add_parser("resume", help="Continue a stopped run")
     agn_sub.add_parser("begin", help="Open one hook")
     agn_rev = agn_sub.add_parser("review", help="Close the open hook and pause")
     agn_rev.add_argument("--note", required=True)
@@ -1431,6 +1461,7 @@ def _cmd_browser_ext(args: argparse.Namespace, paths: RepoPaths, root: Path) -> 
         BrowserExtError,
         bundled_extension_dir,
         install_extension,
+        pack_extension_as_crx,
         package_extension,
         read_manifest,
     )
@@ -1445,9 +1476,31 @@ def _cmd_browser_ext(args: argparse.Namespace, paths: RepoPaths, root: Path) -> 
         elif sub_cmd == "install":
             print(f"Installed to {install_extension(Path(args.to))}")
             print("Load it: enable Developer mode on the browser's extensions page, then Load unpacked.")
+        elif sub_cmd == "pack-crx":
+            _crx, guide = pack_extension_as_crx(Path(args.to))
+            for line in guide.lines():
+                print(line)
     except (BrowserExtError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+    return 0
+
+
+def _cmd_chat_capture(args: argparse.Namespace, paths: RepoPaths, root: Path) -> int:
+    from hive_planner.chat_capture import CaptureServer
+
+    try:
+        server = CaptureServer(lambda: root, run_ingest=not args.no_ingest)
+    except OSError as exc:
+        print(f"Error: could not listen on 127.0.0.1: {exc} (is Hive Planner already open?)", file=sys.stderr)
+        return 1
+    print(f"Listening on 127.0.0.1:{server.port}; saving into {root}. Ctrl+C to stop.")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.stop()
     return 0
 
 
@@ -1575,6 +1628,7 @@ def _cmd_bug_hunt(args: argparse.Namespace, paths: RepoPaths, root: Path) -> int
             root,
             iterations=args.iterations,
             pause_seconds=args.pause_seconds,
+            hosts=args.host,
         )
     except (BugHuntError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -1696,6 +1750,9 @@ def _cmd_implementation_loop(args: argparse.Namespace, paths: RepoPaths, root: P
 def _cmd_agnostic_loop(args: argparse.Namespace, paths: RepoPaths, root: Path) -> int:
     from hive_planner.agnostic_loop import (
         arm,
+        arm_sequence,
+        resume,
+        stop,
         begin,
         choose,
         catalog_problem,
@@ -1741,7 +1798,15 @@ def _cmd_agnostic_loop(args: argparse.Namespace, paths: RepoPaths, root: Path) -
             print(json.dumps(report, indent=2))
             return 0 if report.get("ok") is not False else 3
         if cmd == "arm":
-            payload, code = arm(root, args.reward, args.cycles)
+            if args.steps is None:
+                payload, code = arm(root, args.reward, args.cycles, replace=args.replace)
+            else:
+                steps = [part.strip() for part in args.steps.split(",") if part.strip()]
+                payload, code = arm_sequence(root, steps, args.rounds, args.where, replace=args.replace)
+            print(json.dumps(payload, indent=2))
+            return code
+        if cmd in ("stop", "resume"):
+            payload, code = stop(root, abandon=args.abandon) if cmd == "stop" else resume(root)
             print(json.dumps(payload, indent=2))
             return code
         if cmd == "begin":
@@ -1901,7 +1966,7 @@ def _cmd_voice_bot(args: argparse.Namespace, paths: RepoPaths, root: Path) -> in
 
             cfg = load_voice_bot_config_for_speech(paths)
             url = speech_cli_url(cfg, args.url)
-            io = SoundDeviceIO(device=cfg.input_device)
+            io = SoundDeviceIO(device=cfg.input_device, sensitivity=cfg.interrupt_sensitivity)
             stop = threading.Event()
             try:
                 result = talk(
@@ -2116,6 +2181,7 @@ _COMMANDS: dict[str, Callable[[argparse.Namespace, RepoPaths, Path], int]] = {
     "spec-create": _cmd_spec_create,
     "wiring-audit": _cmd_wiring_audit,
     "browser-ext": _cmd_browser_ext,
+    "chat-capture": _cmd_chat_capture,
     "vendor-sync": _cmd_vendor_sync,
     "unified-verify": _cmd_unified_verify,
     "rosetta-eject": _cmd_rosetta_eject,

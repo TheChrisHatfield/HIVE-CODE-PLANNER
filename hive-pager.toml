@@ -1,15 +1,67 @@
 # hive-pager project config (operator-edited). Store: .hive/pager/ (gitignored).
 [timing]
+daily_wake_budget = 0
 ack_within_s = 300
 repage_every_s = 120
 escalate_after = 3
 
-[slots.agent06]
-aliases = ["06"]
-display = "Instance 06"
-session = "7db3c14d-5186-4af4-aca0-0d6302dd8f71"  # INTANCE_06_TEST live W4 test, 2026-12-09
+[clusters.voice_bot_dev]
+members = ["persona_strata", "strata_voice"]
+mode = "all"
 
-[slots.main]
-session = "f5d16b34-410b-4384-94fa-84c8bd5028f5"  # live bidirectional test, 2026-12-09
-aliases = ["cc-main"]
-display = "Main chat"
+[slots.strata_voice]
+session = "bc1ecdad-1ba2-49d8-a17d-4c0beb4b773b"
+
+[slots.persona_strata]
+session = "563c8288-6994-4c4f-b68b-bf07ad651527"
+
+[slots.ag-baa87bdb]
+session = "85d01932-0332-4ddc-ac6b-a5ce8fdf0e1a"
+
+[slots.orchestrator]
+display = "Fanex (orchestrator)"
+aliases = ["fanex"]
+
+[slots.spec-writer]
+display = "Briles (spec-writer)"
+aliases = ["briles"]
+
+[slots.miner]
+display = "Weda (miner)"
+aliases = ["weda"]
+
+[slots.builder]
+display = "Viabis (builder)"
+aliases = ["viabis"]
+
+[slots.worker-1]
+display = "Fenur (worker-1)"
+aliases = ["fenur"]
+
+[slots.worker-2]
+display = "Gikex (worker-2)"
+aliases = ["gikex"]
+
+[clusters.hive_code_planner]
+members = ["orchestrator", "spec-writer", "miner", "builder", "worker-1", "worker-2"]
+mode = "all"
+
+[clusters.hive_code_planner-council]
+members = ["orchestrator", "spec-writer", "miner", "builder"]
+mode = "all"
+
+[clusters.hive_code_planner-squad1]
+members = ["worker-1", "worker-2"]
+mode = "all"
+
+[onboard]
+self_join = "request"
+
+[prune]
+auto = "safe"
+
+[nest]
+enabled = true
+
+[closed_chats]
+wake = true

@@ -73,7 +73,10 @@ def main() -> int:
     ROOT = hook_root(pager.discover_root(Path.cwd()))
 
     runtime = (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("HIVE_PAGER_RUNTIME", "claude")).strip().lower()
-    slot = os.environ.get("HIVE_PAGER_SLOT", "").strip()
+    try:
+        slot = pager.bound_slot(ROOT)  # R125: the slot this chat holds now, not the one it started with
+    except (pager.PagerError, OSError):
+        slot = ""
     payload = _stop_input()
     # R93: agent_id marks a Stop inside a subagent or in-process teammate; the slot is the main agent's.
     if not slot or _already_continued(payload) or payload.get("agent_id"):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -16,7 +17,7 @@ from hive_planner.chunker import _closes_fence, _open_fence
 from hive_planner.config import RepoPaths, validate_feature_id
 from hive_planner.memory_routing import _TAG_BEHAVIORAL as TAG_BEHAVIORAL
 from hive_planner.memory_routing import _TAG_OPERATIONAL as TAG_OPERATIONAL
-from hive_planner.text_files import read_text_strict as _read_text, write_text_like
+from hive_planner.text_files import read_json_object, read_text_strict as _read_text, write_text_like
 
 
 def _read_saved_text(path: Path) -> str:
@@ -397,6 +398,53 @@ def feature_picker_snapshot(paths: RepoPaths) -> tuple[list[str], str | None]:
     """Feature dialog choices and the primary active lane read from disk."""
     choices = list_project_features(paths)
     return choices, parse_active_feature(paths)
+
+
+RETIRED_FEATURES_PATH = Path(".hive") / "retired-features.json"
+
+
+def retired_features(paths: RepoPaths) -> list[str]:
+    """Features the person has put away (launcher-shell-style R22). An unreadable file hides nothing."""
+    data = read_json_object(paths.root / RETIRED_FEATURES_PATH)
+    names = data.get("retired") if data else None
+    if not isinstance(names, list):
+        return []
+    return [name for name in names if isinstance(name, str)]
+
+
+def visible_features(choices: list[str], retired: list[str], keep: str | None = None) -> list[str]:
+    """`choices` without the retired ones. `keep` (the active or the picked one) always stays."""
+    hidden = set(retired)
+    return [name for name in choices if name == keep or name not in hidden]
+
+
+def set_feature_retired(paths: RepoPaths, feature: str, retired: bool) -> AgentsRepairResult:
+    """Retire or restore a feature. Its spec folder and AGENTS.md are left as they are."""
+    if retired and feature == parse_active_feature(paths):
+        return AgentsRepairResult(False, feature=feature, detail="it is the active feature; set another active first")
+    target = paths.root / RETIRED_FEATURES_PATH
+    data: dict = {}
+    previous = b""
+    if target.exists():
+        loaded = read_json_object(target)
+        if loaded is None or not isinstance(loaded.get("retired", []), list):
+            return AgentsRepairResult(
+                False, feature=feature, detail=f"{RETIRED_FEATURES_PATH.as_posix()} cannot be read; fix or delete it"
+            )
+        data = loaded
+    names = {name for name in data.get("retired", []) if isinstance(name, str)}
+    if (feature in names) == retired:
+        return AgentsRepairResult(False, feature=feature, detail="already retired" if retired else "not retired")
+    names.symmetric_difference_update({feature})
+    data["retired"] = sorted(names)
+    try:
+        if target.exists():
+            previous = target.read_bytes()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        write_text_like(target, json.dumps(data, indent=2) + "\n", previous)
+    except OSError as exc:
+        return AgentsRepairResult(False, feature=feature, detail=str(exc))
+    return AgentsRepairResult(True, feature=feature, detail="retired" if retired else "restored")
 
 
 def feature_combobox_selection(choices: list[str], active: str | None) -> str:

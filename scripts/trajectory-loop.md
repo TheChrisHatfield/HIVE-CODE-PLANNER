@@ -2,6 +2,10 @@
 
 Shared procedure for every reward in `scripts/agnostic_loop.py`. `scripts/trajectory_remap.py` starts that same script. The reward-specific job is in the command that pointed here. Reward tables are `.hive/agnostic-loop/catalog.json`.
 
+## A step list from Controls
+
+If `state.json` has a `sequence`, the user built the list. Never arm, choose, or resume. If `status` is `running`, finish that step and review it. Otherwise run `begin` once and do what its `rule` says, on `where` when it is set. `previous_review` names the note from the step before. A rule that says to change no files means exactly that. Exit 2 from `begin` or `review` means the list is finished or the user stopped it: report that, and do not start a sleeper. Then follow One tick and Wake below, and skip Start.
+
 ## Start
 
 1. Read `.hive/agnostic-loop/state.json`.
@@ -24,9 +28,9 @@ Do only the open hook's job. Then:
 py -3.11 scripts/agnostic_loop.py review --note "..."
 ```
 
-Exit 2 and sequence complete mean the cap is reached. That is success. `next_hook` is null. Do not arm another sequence and do not start a sleeper.
+Exit 2 and sequence complete mean the cap is reached. That is success. Do not arm another sequence and do not start a sleeper.
 
-If several wake notifications arrive in one turn, run one cycle. Ignore a late tick from a sleeper that has already been replaced.
+If several wake notifications arrive together, run one cycle for them. A tick that arrives after that cycle's review starts the next cycle, even in the same turn. Ignore a late tick from a sleeper that has already been replaced.
 
 ## Wake
 

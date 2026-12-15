@@ -31,8 +31,8 @@ def test_stale_readme_codespec_help_includes_check_pack(tmp_path: Path) -> None:
 
     text = load_user_guide(cfg)
 
-    assert "**Check pack**" in text
-    assert "**Handoff**" in text
+    assert "**Write instructions**" in text
+    assert "**Commit**" in text
     assert text.count("## Implementation loop") == 1
 
 
@@ -48,8 +48,8 @@ def test_fenced_implementation_loop_heading_still_gets_codespec_help(tmp_path: P
 
     text = load_user_guide(cfg)
 
-    assert "**Check pack**" in text
-    assert "**Handoff**" in text
+    assert "**Write instructions**" in text
+    assert "**Commit**" in text
 
 
 def test_indented_fence_line_does_not_hide_the_codespec_section(tmp_path: Path) -> None:

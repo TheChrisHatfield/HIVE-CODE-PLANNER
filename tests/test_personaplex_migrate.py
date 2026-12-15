@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import sys
+import types
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -262,6 +263,111 @@ def test_encoder_packages_ported_into_working_copy():
     assert (root / "inference_utils" / "utils.py").is_file()
     src = (root / "inference_utils" / "utils.py").read_text(encoding="utf-8")
     assert "squeeze(0)" in src
+
+
+def test_encoder_gives_back_card_memory_after_load(monkeypatch):
+    """PP26: the encoder child hands back the card memory torch reserved for load-time copies."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("uvicorn")
+    with _working_moshi():
+        import moshi.server_conditioner as conditioner
+
+        here = Path(conditioner.__file__).resolve().as_posix()
+        assert "personaplex-migrate" in here
+        calls: list[str] = []
+        monkeypatch.setattr(conditioner.gc, "collect", lambda: calls.append("collect"))
+        monkeypatch.setattr(conditioner.torch.cuda, "empty_cache", lambda: calls.append("empty_cache"))
+        conditioner.release_unused_card_memory("cpu")
+        assert calls == []  # nothing to give back, and no CUDA call on a CPU-only host
+        conditioner.release_unused_card_memory("cuda:1")
+        assert calls == ["collect", "empty_cache"]  # dead copies are collected before the cache is emptied
+        # Last statement of the constructor: after both weight loads, before the first request.
+        body = inspect.getsource(conditioner.EncoderService.__init__).rstrip()
+        assert body.endswith("release_unused_card_memory(device)")
+        assert body.index("load_weights()") < body.index("release_unused_card_memory(device)")
+        # PP27: the 8-bit step runs after the weights are loaded and before the memory is handed back.
+        assert body.index("load_weights()") < body.index("quantize_embedder_int8(cond)")
+        assert body.index("if int8_wanted(device):") < body.index("release_unused_card_memory(device)")
+
+
+def test_encoder_embedder_is_stored_in_8_bit_unless_switched_off(monkeypatch):
+    """PP27: only the ARC embedder's linear layers change; `HIVE_ENCODER_INT8=0` keeps 16-bit."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("uvicorn")
+    bnb = pytest.importorskip("bitsandbytes")
+    nn = torch.nn
+    with _working_moshi():
+        import moshi.server_conditioner as conditioner
+
+        monkeypatch.delenv("HIVE_ENCODER_INT8", raising=False)
+        assert conditioner.int8_wanted("cuda:1") is True
+        assert conditioner.int8_wanted("cpu") is False
+        monkeypatch.setenv("HIVE_ENCODER_INT8", "0")
+        assert conditioner.int8_wanted("cuda:1") is False
+
+        model = nn.Module()
+        model.embedder = nn.Module()
+        model.embedder.tok_embeddings = nn.Embedding(8, 16)
+        model.embedder.layers = nn.ModuleDict({"0": nn.Sequential(nn.Linear(16, 16, bias=False))})
+        model.embedder.with_bias = nn.Linear(4, 4)
+        model.bridge_module = nn.Linear(16, 32, bias=False)
+        assert conditioner.quantize_embedder_int8(model) == 1
+        assert isinstance(model.embedder.layers["0"][0], bnb.nn.Linear8bitLt)
+        assert type(model.bridge_module) is nn.Linear
+        assert type(model.embedder.with_bias) is nn.Linear and model.embedder.with_bias.bias is not None
+        assert type(model.embedder.tok_embeddings) is nn.Embedding
+        assert conditioner.quantize_embedder_int8(nn.Linear(2, 2)) == 0  # no embedder, nothing to do
+
+
+def test_encoder_weights_are_read_without_a_memory_map(tmp_path: Path, monkeypatch):
+    """PP28: both encoder weight reads match safetensors' values and never call `load_file`."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("uvicorn")
+    st = pytest.importorskip("safetensors.torch")
+    want = {
+        "embedder.w": torch.arange(6, dtype=torch.float32).reshape(2, 3) / 7,
+        "bridge_module.w": torch.tensor([1.5, -2.0], dtype=torch.float16),
+        "other.ids": torch.arange(4, dtype=torch.int64),
+        "other.none": torch.empty((0, 3), dtype=torch.float32),
+    }
+    path = tmp_path / "model.safetensors"
+    st.save_file(want, str(path))
+    # arc_encoder imports xformers, which the live encoder gets from a stub directory.
+    for name in ("xformers", "xformers.ops", "xformers.ops.fmha", "xformers.ops.fmha.attn_bias"):
+        stub = types.ModuleType(name)
+        stub.memory_efficient_attention = None
+        stub.BlockDiagonalCausalMask = stub.BlockDiagonalMask = object
+        monkeypatch.setitem(sys.modules, name, stub)
+    with _working_moshi():
+        import moshi.conditioners.arc_encoder as arc
+        import moshi.server_conditioner as conditioner
+        from moshi.utils.safetensors_read import iter_tensors
+
+        got = dict(iter_tensors(path))
+        assert sorted(got) == sorted(want)
+        for name, tensor in want.items():
+            assert got[name].dtype == tensor.dtype and got[name].shape == tensor.shape
+            assert torch.equal(got[name], tensor)
+        assert sorted(name for name, _ in iter_tensors(path, "other.")) == ["other.ids", "other.none"]
+        short = tmp_path / "short.safetensors"
+        short.write_bytes(path.read_bytes()[:-4])
+        with pytest.raises(OSError, match="truncated"):
+            dict(iter_tensors(short))
+
+        assert not hasattr(arc, "load_file") and not hasattr(conditioner, "load_file")
+        loaded: dict = {}
+
+        class _Stub:
+            _hf_repo, device, finetune = "local/test", "cpu", False
+            embedder = bridge_module = torch.nn.Identity()
+
+            def load_state_dict(self, state, **_kwargs):
+                loaded.update(state)
+
+        monkeypatch.setattr(arc, "hf_hub_download", lambda _repo, _name: str(path))
+        arc.ArcEncoderConditioner.load_weights(_Stub())
+        assert torch.equal(loaded["embedder.w"], want["embedder.w"].to(torch.float16))
+        assert loaded["embedder.w"].dtype == torch.float16
 
 
 def test_working_copy_loaders_resolve_local_encoder_paths(tmp_path: Path):

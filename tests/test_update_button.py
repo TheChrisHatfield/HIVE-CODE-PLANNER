@@ -3,14 +3,17 @@ from __future__ import annotations
 
 import os
 import stat
+import subprocess
 from pathlib import Path
 
 import pytest
 
-from hive_planner.bootstrap import init_project
+from hive_planner.bootstrap import _PLACEHOLDER_LINES, _is_placeholder, init_project
+from hive_planner.ci_handoff import run_ci_check
 from hive_planner.config import RepoPaths
 from hive_planner.launcher.service import run_project_bug_hunt_install, run_update_linked_repo
 from hive_planner.pager_onboard import hooks_installed
+from hive_planner.spec_drift import spec_creation_gaps
 from hive_planner.vendor_sync import same_content
 
 HIVE = Path(__file__).resolve().parents[1]
@@ -202,3 +205,167 @@ def test_a_skill_that_cannot_be_written_is_a_warning_not_a_failure(project: Path
     assert result["ok"] is True and "skill" not in result["pager"]
     assert any("Pager skill not copied" in w for w in result["warnings"])
 
+
+
+EXAMPLE_SPEC = "docs/specs/example-feature/spec.md"
+# The placeholder as projects set up before the spec template sections existed still have it.
+OLD_PLACEHOLDER = """# Spec: example-feature
+
+## What
+
+Replace this spec with the first real feature for your project.
+
+## Out of scope
+
+MY OWN NOTE
+"""
+
+
+def _spec_gaps(target: Path) -> list[str]:
+    return spec_creation_gaps(RepoPaths(root=target), "example-feature", include_active=False)
+
+
+def test_update_completes_an_old_placeholder_spec(project: Path) -> None:
+    path = project / EXAMPLE_SPEC
+    path.write_text(OLD_PLACEHOLDER, encoding="utf-8")
+    assert len(_spec_gaps(project)) == 3
+    result = _update(project)
+    text = path.read_text(encoding="utf-8")
+    assert all(line in text for line in OLD_PLACEHOLDER.splitlines())
+    assert _spec_gaps(project) == []
+    assert EXAMPLE_SPEC in result["files_written"] and EXAMPLE_SPEC not in result["files_kept"]
+    assert (project / result["backup_dir"] / EXAMPLE_SPEC).read_text(encoding="utf-8") == OLD_PLACEHOLDER
+    again = _update(project)
+    assert again["files_written"] == [] and path.read_text(encoding="utf-8") == text
+
+
+def test_update_adds_only_the_sections_that_are_missing(project: Path) -> None:
+    path = project / EXAMPLE_SPEC
+    path.write_text(OLD_PLACEHOLDER + "\n## Assumptions\n\n- MY ASSUMPTION\n", encoding="utf-8")
+    _update(project)
+    text = path.read_text(encoding="utf-8")
+    assert text.count("## Assumptions") == 1 and "MY ASSUMPTION" in text
+    assert _spec_gaps(project) == []
+
+
+def test_update_keeps_the_placeholders_line_endings(project: Path) -> None:
+    path = project / EXAMPLE_SPEC
+    path.write_bytes(OLD_PLACEHOLDER.replace("\n", "\r\n").encode("utf-8"))
+    _update(project)
+    data = path.read_bytes()
+    assert b"## Assumptions" in data and data.count(b"\n") == data.count(b"\r\n")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"# Spec: example-feature\n\n## What\n\nMy real feature.\n",
+        b"\xff\xfe\x00 not text",
+    ],
+)
+def test_update_leaves_a_spec_that_is_not_the_placeholder(project: Path, data: bytes) -> None:
+    path = project / EXAMPLE_SPEC
+    path.write_bytes(data)
+    result = _update(project)
+    assert path.read_bytes() == data
+    assert EXAMPLE_SPEC in result["files_kept"]
+
+# The four example files as the first Hive Planner projects got them.
+FIRST_PLACEHOLDERS = {
+    "docs/delta/20_micro/example-feature.md": "# Feature Micro Brief: example-feature\n\n**Hook:** `spec.flow`\n\n"
+    "## Feature Name\n\nExample feature — replace with your first real feature.\n",
+    EXAMPLE_SPEC: OLD_PLACEHOLDER,
+    "docs/specs/example-feature/plan.md": "# Plan: example-feature\n\n## Approach\n\n"
+    "Describe technical approach after spec review.\n",
+    "docs/specs/example-feature/tasks.md": "# Tasks: example-feature\n\n## Task 1\n\n"
+    "- [ ] Rename `example-feature` to your feature id\n",
+}
+
+
+def _health(target: Path) -> list[str]:
+    steps = run_ci_check(RepoPaths(root=target)).steps
+    return [f"{s.name}: {s.detail}" for s in steps if s.name in ("handoff-artifacts", "spec-drift") and not s.ok]
+
+
+def test_update_makes_the_first_placeholders_pass_the_health_check(project: Path) -> None:
+    for rel, text in FIRST_PLACEHOLDERS.items():
+        (project / rel).write_text(text, encoding="utf-8")
+    assert _health(project)
+    result = _update(project)
+    assert _health(project) == []
+    for rel, text in FIRST_PLACEHOLDERS.items():
+        assert rel in result["files_written"] and rel not in result["files_kept"]
+        assert (project / result["backup_dir"] / rel).read_text(encoding="utf-8") == text
+    assert _update(project)["files_written"] == []
+
+
+def test_update_leaves_rewritten_example_files(project: Path) -> None:
+    mine = {rel: f"# Mine\n\n{rel}\n".encode() for rel in FIRST_PLACEHOLDERS}
+    for rel, data in mine.items():
+        (project / rel).write_bytes(data)
+    _update(project)
+    assert {rel: (project / rel).read_bytes() for rel in mine} == mine
+
+
+def test_the_current_placeholders_are_recognised(project: Path) -> None:
+    for rel in _PLACEHOLDER_LINES:
+        assert _is_placeholder(rel, (project / rel).read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "# Spec: billing\n\n## What\n\nReplace this spec with the first real feature for your project.\n",
+        '# Spec: example-feature\n\nWe removed "Replace this spec with the first real feature for your project."\n',
+        "# Spec: example-feature\n\n```\nReplace this spec with the first real feature for your project.\n```\n",
+    ],
+)
+def test_a_spec_that_only_quotes_the_placeholder_line_is_left_alone(project: Path, text: str) -> None:
+    (project / EXAMPLE_SPEC).write_text(text, encoding="utf-8")
+    _update(project)
+    assert (project / EXAMPLE_SPEC).read_text(encoding="utf-8") == text
+
+
+def test_update_appends_nothing_into_an_unclosed_code_block(project: Path) -> None:
+    path = project / EXAMPLE_SPEC
+    path.write_text(OLD_PLACEHOLDER + "\n```\nnever closed\n", encoding="utf-8")
+    _update(project)
+    first = path.read_bytes()
+    assert b"## Assumptions" not in first and first.rstrip().endswith(b"never closed")
+    assert _update(project)["files_written"] == [] and path.read_bytes() == first
+
+
+def test_a_read_only_placeholder_is_explained(project: Path) -> None:
+    path = project / EXAMPLE_SPEC
+    path.write_text(OLD_PLACEHOLDER, encoding="utf-8")
+    os.chmod(path, stat.S_IREAD)
+    try:
+        result = _update(project)
+    finally:
+        os.chmod(path, stat.S_IREAD | stat.S_IWRITE)
+    assert result["ok"] is False
+    assert "spec.md" in result["error"] and "try again" in result["error"]
+    assert path.read_text(encoding="utf-8") == OLD_PLACEHOLDER
+
+
+def test_update_keeps_front_matter_first(project: Path) -> None:
+    path = project / "docs/specs/example-feature/plan.md"
+    front = "---\nowner: me\n---\n"
+    path.write_text(front + FIRST_PLACEHOLDERS["docs/specs/example-feature/plan.md"], encoding="utf-8")
+    _update(project)
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith(front) and "planning-rosetta-stone" in text
+
+
+@pytest.mark.skipif(os.name != "nt", reason="uses a Windows junction")
+def test_update_does_not_write_through_a_link_that_leaves_the_project(project: Path, tmp_path: Path) -> None:
+    folder = project / "docs" / "specs" / "example-feature"
+    outside = tmp_path / "outside"
+    folder.rename(outside)
+    (outside / "spec.md").write_text(OLD_PLACEHOLDER, encoding="utf-8")
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(folder), str(outside)], check=True, capture_output=True)
+    try:
+        _update(project)
+        assert (outside / "spec.md").read_text(encoding="utf-8") == OLD_PLACEHOLDER
+    finally:
+        os.rmdir(folder)

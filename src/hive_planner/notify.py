@@ -9,7 +9,10 @@ from pathlib import Path
 from hive_planner.runtime_paths import APP_DISPLAY_NAME, is_frozen
 
 NOTICE_TITLE = APP_DISPLAY_NAME
-MEMORY_CHECK_BODY = "Automated: continual learning is updating this repo's memory."
+MEMORY_CHECK_BODY = (
+    "Memory check due. AGENTS.md has not been updated.\n"
+    "To update it, run /continual-learning in this repo's chat."
+)
 
 
 # The popup is a glance: a few facts, each cut to about two lines.

@@ -38,8 +38,10 @@ _BEARER_RE = re.compile(r"(?i)Bearer\s+\S+")
 
 HIVE_INSPECT_ID: ContextVar[str | None] = ContextVar("hive_inspect_id", default=None)
 
-UNRECORDED_TOOLS = frozenset({"hive_ping", "hive_agent_live", "hive_agent_catalog"})
-UNRECORDED_ACTIONS = frozenset({"voice.live", "launcher.catalog", "launcher.status"})
+UNRECORDED_TOOLS = frozenset({"hive_ping", "hive_agent_live", "hive_agent_catalog", "hive_ui_diag"})
+UNRECORDED_ACTIONS = frozenset({"voice.live", "launcher.catalog", "launcher.status", "ui.tree", "ui.read",
+                                "ui.dialogs", "ui.errors", "ui.regions", "ui.state", "ui.diag", "diag.pulse", "diag.threads",
+                                "diag.emergency", "ctl.list", "ctl.log", "ctl.mode"})
 
 
 def tool_unrecorded(name: str) -> bool:

@@ -13,9 +13,38 @@ import pytest  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
+def _no_real_pager_chat(monkeypatch):
+    """A test run from inside a chat is not that chat to the pager: no session or slot leaks in."""
+    for name in ("CLAUDE_CODE_SESSION_ID", "HIVE_PAGER_SESSION", "HIVE_PAGER_SLOT"):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _no_speech_model_preload(monkeypatch):
+    """Opening the Messages window never loads the real speech model behind a test."""
+    monkeypatch.setattr("hive_planner.launcher.dictation.warm", lambda: None)
+
+
+@pytest.fixture(autouse=True)
 def _no_memory_popup(monkeypatch):
     """Tests that save memory never open a real popup. A test of the popup clears this."""
     monkeypatch.setenv("HIVE_MEMORY_POPUP", "0")
+
+
+@pytest.fixture(autouse=True)
+def _no_real_chat_capture_listener(monkeypatch):
+    """Building the launcher never opens the real chat-capture port or writes the real pairing."""
+    monkeypatch.setenv("HIVE_CHAT_CAPTURE", "0")
+
+
+@pytest.fixture(autouse=True)
+def _no_repair_of_real_projects(monkeypatch):
+    """Building the launcher never writes Hive files into the project this machine has active."""
+    import sys
+
+    app = sys.modules.get("hive_planner.launcher.app")
+    if app is not None:
+        monkeypatch.setattr(app.HivePlannerApp, "_repair_active_project_on_start", lambda self: None)
 
 
 @pytest.fixture(autouse=True)
@@ -23,6 +52,12 @@ def _voice_gpu_check_off(monkeypatch):
     """The speech GPU check never reads the real machine, so a test passes on a box with no GPU.
     A test of the check clears this variable and passes its own inventory."""
     monkeypatch.setenv("HIVE_VOICE_SKIP_GPU_CHECK", "1")
+
+
+@pytest.fixture(autouse=True)
+def _voice_free_memory_unknown(monkeypatch):
+    """The cold-load memory check (R58) never reads the real cards: unknown, so nothing is refused."""
+    monkeypatch.setattr("hive_planner.voice_gpu_budget.free_mib", lambda **_k: {})
 
 
 @pytest.fixture(autouse=True)

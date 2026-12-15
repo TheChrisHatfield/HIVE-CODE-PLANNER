@@ -17,6 +17,7 @@ Slice 5a scope:
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import threading
 import time
@@ -41,6 +42,8 @@ from hive_planner.voice_bot import (
     speech_child_inspect,
 )
 from hive_planner.voice_bridge import bridge_endpoint_path, bridge_is_live, bridge_token_path
+from hive_planner import voice_gpu_budget
+from hive_planner import voice_moshi_server as vms
 from hive_planner.voice_gpu import GPU_REFUSAL_CODES
 from hive_planner.voice_moshi import (
     MOSHI_SPOKEN,
@@ -68,6 +71,7 @@ CODE_EMPTY_INSTRUCTION = "empty_instruction"
 CODE_SUBMITTED = "submitted"
 CODE_CONFIG_INVALID = "config_invalid"
 CODE_INPUT_DEVICE_SAVED = "input_device_saved"
+CODE_SENSITIVITY_SAVED = "interrupt_sensitivity_saved"
 CODE_GPU_SAVED = "gpu_saved"
 CODE_GPU_BRIDGE_STOP_FAILED = "gpu_bridge_stop_failed"
 CODE_GPU_CALL_ACTIVE = "gpu_call_active"
@@ -223,6 +227,11 @@ class _BridgeToolBroker:
 class VoicePanelController:
     """Maps panel controls to runtime hops. `post` is injectable so tests need no socket."""
 
+    _idle_timer: Any = None  # R58; a class default, so shutdown is safe on any instance
+    # The UI thread (mic-off) and the call worker both start this timer; one must not orphan the other's.
+    _timer_lock = threading.RLock()
+    _last_call_failed = False  # its error message stays on the panel when the models unload
+
     def __init__(
         self,
         project_root_getter: Callable[[], Path | None],
@@ -235,6 +244,7 @@ class VoicePanelController:
         listen_gate: Callable[[Any], str | None] | None = None,
         prewarm_fn: Callable[[str, float, threading.Event], Any] | None = None,
         autostart_bridge: bool = False,
+        timer_factory: Callable[[float, Callable[[], None]], Any] | None = None,
     ) -> None:
         self._project_root_getter = project_root_getter
         self._post_fn = post or self._post_to_bridge
@@ -283,6 +293,10 @@ class VoicePanelController:
         self._task_ref: tuple[str, str] | None = None
         self._task_label: str | None = None
         self._task_stop: threading.Event | None = None
+        # R58: idle unload. The lock keeps a new call from loading while the models are being stopped.
+        self._timer_factory = timer_factory or threading.Timer
+        self._idle_timer: Any = None
+        self._gpu_lock = threading.Lock()
 
     # --- helpers --------------------------------------------------------
 
@@ -428,6 +442,7 @@ class VoicePanelController:
             "audio_enabled": bool(cfg.audio_enabled) if cfg else False,
             "edits_enabled": bool(cfg.edits_enabled) if cfg else False,
             "input_device": cfg.input_device if cfg else None,
+            "interrupt_sensitivity": cfg.interrupt_sensitivity if cfg else "normal",
             "gpu_index": cfg.gpu_index if cfg else None,
             "config_error": config_error,
             "mcp_allowlist": dict(cfg.mcp_allowlist) if cfg else {},
@@ -533,6 +548,123 @@ class VoicePanelController:
             return False, str(exc)
         return True, "Saved mcp_timeout_s."
 
+    # --- graphics card use (R58) ---------------------------------------
+
+    def gpu_prefs(self) -> voice_gpu_budget.RuntimePrefs:
+        """The open project's choices; until it has saved any, those of the Hive checkout."""
+        project = self.project_root()
+        if project is not None and voice_gpu_budget.prefs_path(project).is_file():
+            return voice_gpu_budget.load_prefs(project)
+        return voice_gpu_budget.load_prefs(self._voice_config_read_root())
+
+    def set_gpu_prefs(self, *, keep_voice_ready: bool | None = None, idle_unload_s: int | None = None) -> tuple[bool, str]:
+        root = self.project_root() or self._voice_config_read_root()
+        if root is None:
+            return False, "No project or Hive checkout to save the setting in."
+        now = self.gpu_prefs()
+        new = voice_gpu_budget.RuntimePrefs(
+            keep_voice_ready=now.keep_voice_ready if keep_voice_ready is None else bool(keep_voice_ready),
+            idle_unload_s=now.idle_unload_s if idle_unload_s is None else max(0, int(idle_unload_s)),
+        )
+        try:
+            voice_gpu_budget.save_prefs(root, new)
+        except OSError as exc:
+            return False, f"Could not save the setting ({exc})."
+        if new.keep_voice_ready:
+            self._cancel_idle_unload()
+            if not now.keep_voice_ready:
+                self.prestart_moshi()
+        elif not self._moshi_worker_running():
+            self._arm_idle_unload()
+        return True, "Saved."
+
+    @staticmethod
+    def _owns_voice_models() -> bool:
+        return any(bool(getattr(child, "running", False)) for child in (SERVER, ENCODER, LLM))
+
+    def gpu_state(self) -> str | None:
+        """Panel line while this window holds voice models on a card, else None. Cheap: no probe."""
+        return "Voice is using the GPU \u00b7 Release" if self._owns_voice_models() else None
+
+    def _cancel_idle_unload(self) -> None:
+        with self._timer_lock:
+            timer, self._idle_timer = self._idle_timer, None
+            if timer is not None:
+                timer.cancel()
+
+    def _arm_idle_unload(self) -> None:
+        with self._timer_lock:
+            self._cancel_idle_unload()
+            prefs = self.gpu_prefs()
+            if prefs.keep_voice_ready or prefs.idle_unload_s <= 0 or not self._owns_voice_models():
+                return
+            timer = self._timer_factory(float(prefs.idle_unload_s), self._idle_unload)
+            timer.daemon = True
+            self._idle_timer = timer
+            timer.start()
+
+    def _idle_unload(self) -> None:
+        self._idle_timer = None
+        with self._gpu_lock:
+            if self._call_is_live():
+                return
+            self._unload_voice_models()
+        if not self._last_call_failed:
+            self._add_notice("Voice models unloaded after the mic was off. The next mic press loads them again.")
+
+    def _call_is_live(self) -> bool:
+        """A call the operator has not hung up. A worker still winding down after mic-off is not one:
+        it must not keep the models on the cards."""
+        # Read only: `_moshi_worker_running` reaps, and from the timer thread that would drop a call
+        # that is assigned but not started yet. The thread is read first: a live new thread
+        # already has its new stop event.
+        thread = self._talk_thread
+        if thread is None or not thread.is_alive():
+            return False
+        stop = self._talk_stop
+        return not (stop is not None and stop.is_set())
+
+    def _unload_voice_models(self) -> None:
+        """Stop only the servers this window started. Caller holds `_gpu_lock` and no call runs."""
+        for step in (self._stop_prewarm, drop_held_session, SERVER.stop, LLM.stop, ENCODER.stop):
+            try:
+                step()
+            except Exception:  # noqa: BLE001 - one failing stop must not keep the others loaded
+                pass
+
+    def release_gpus(self) -> tuple[bool, str]:
+        """The Release button. Says what is still running that Hive did not start and so left alone."""
+        if self._call_is_live():
+            return False, "A call is running. End it first, then release the GPUs."
+        if not self._gpu_lock.acquire(blocking=False):
+            return False, "The models are already being unloaded."
+        try:
+            self._cancel_idle_unload()
+            self._unload_voice_models()
+        finally:
+            self._gpu_lock.release()
+        left = self._servers_still_answering()
+        if left:
+            return True, (
+                f"Released what this window loaded. Still running, started elsewhere and left alone: {', '.join(left)}."
+            )
+        return True, "Voice models unloaded."
+
+    def _servers_still_answering(self) -> list[str]:
+        cfg = self._listen_config()
+        if cfg is None:
+            return []
+        try:
+            env = vms.moshi_child_env(os.environ, cfg)
+            found = (
+                ("speech server", vms.moshi_http_up(cfg.moshi_url)),
+                ("reference encoder", vms.reference_encoder_reachable(env)),
+                ("reference writer", vms.rag_llm_reachable(env)),
+            )
+        except Exception:  # noqa: BLE001 - the report is advisory
+            return []
+        return [name for name, up in found if up]
+
     def prestart_moshi(self, gate: Callable[[Any], str | None] | None = None) -> threading.Thread | None:
         """Start the local Moshi server at launcher start, so the first mic press finds it ready.
 
@@ -546,6 +678,8 @@ class VoicePanelController:
         cfg = self._listen_config()
         if cfg is None or cfg.voice_layer != "moshi" or not cfg.moshi_autostart:
             return None
+        if not self.gpu_prefs().keep_voice_ready:
+            return None  # R58: by default the models load on the first mic press
         run_gate = gate or moshi_call_gate
 
         def _run() -> None:
@@ -675,11 +809,16 @@ class VoicePanelController:
                 return "The previous call is still shutting down. Try the mic again in a moment."
             self.mic_active = True
             return None
+        self._cancel_idle_unload()
+        self._last_call_failed = False
         # A launch pre-warm still holds the server's socket slot: abort it before the call gate runs.
         self._stop_prewarm()
         stop = threading.Event()
         io = self._io_factory(cfg.input_device)
         self._talk_io = io
+        apply = getattr(io, "set_interrupt_sensitivity", None)
+        if callable(apply):
+            apply(cfg.interrupt_sensitivity)
         if self._speaker_muted:
             setter = getattr(io, "set_muted", None)
             if callable(setter):
@@ -732,6 +871,8 @@ class VoicePanelController:
                         return
                     self._note_device(io)
                 try:
+                    with self._gpu_lock:
+                        pass  # an unload that is under way finishes before this call loads
                     code = _gate()
                 finally:
                     # UX-1: the panel shows "Connecting..." until the gate answers, then "Listening...".
@@ -752,7 +893,10 @@ class VoicePanelController:
                     refused = True
                     self._talk_result = {"error": code}
                     self.mic_active = False  # state first, then the notice that reports it
-                    self._add_notice(moshi_mic_gate_notice(code))
+                    note = moshi_mic_gate_notice(code)
+                    if code == "gpu_memory_busy" and voice_gpu_budget.LAST_SHORTFALL:
+                        note = f"{voice_gpu_budget.LAST_SHORTFALL} ({code})"
+                    self._add_notice(note)
                     return
                 self._talk_result = dict(
                     self._talk_fn(
@@ -781,9 +925,14 @@ class VoicePanelController:
                     self._talk_io = None
                     self.on_mute(False)
                     error = str(self._talk_result.get("error") or "")
+                    self._last_call_failed = bool(error) and not stop.is_set()
                     if error and not refused and not stop.is_set():
                         self._add_notice(f"Call ended with an error ({error}). Start the mic to call again.")
                         self._talk_result = {}
+                # R58: however the call ended, the models are unloaded after the idle time.
+                # A timer started by mic-off is left running: its clock starts at the click.
+                if self._idle_timer is None:
+                    self._arm_idle_unload()
 
         self.mic_active = True  # set before the worker starts, so a refusal can clear it
         from hive_planner.voice_moshi_server import SERVER_LOG
@@ -880,7 +1029,12 @@ class VoicePanelController:
         # moshi_unreachable on hang-up. drop_held_session only closes the spare handshake.
         self.on_mute(True)
         if stop is not None:
+            first = not stop.is_set()
             stop.set()
+            if first:
+                # R58: the unload clock starts at the first click, not when a slow worker finally
+                # exits. A second click must not push it back.
+                self._arm_idle_unload()
         close_live_session()
         drop_held_session()
         if thread is not None:
@@ -1126,6 +1280,22 @@ class VoicePanelController:
             return InputDeviceResult(False, CODE_CONFIG_INVALID, None, str(exc))
         return InputDeviceResult(True, CODE_INPUT_DEVICE_SAVED, reloaded, "Microphone saved.")
 
+    def set_interrupt_sensitivity(self, value: str) -> InputDeviceResult:
+        """R55b: save `interrupt_sensitivity`; `input_device` carries the reloaded microphone as is."""
+        paths = self._paths()
+        if paths is None:
+            return InputDeviceResult(False, CODE_NO_PROJECT, None, "Open a project before changing this setting.")
+        cfg, err = self._config_state()
+        if err is not None or cfg is None:
+            return InputDeviceResult(
+                False, CODE_CONFIG_INVALID, None, f"config.json is invalid; fix it before saving: {err}"
+            )
+        try:
+            save_voice_bot_config(paths, replace(cfg, interrupt_sensitivity=(value or "").strip().lower()))
+        except VoiceBotError as exc:
+            return InputDeviceResult(False, CODE_CONFIG_INVALID, cfg.input_device, str(exc))
+        return InputDeviceResult(True, CODE_SENSITIVITY_SAVED, cfg.input_device, "Saved. It applies from the next call.")
+
     def set_gpu_index(self, index: int | None) -> GpuResult:
         """Save `gpu_index` (the GPU for the local Moshi server) to config.json, then reload it.
 
@@ -1239,9 +1409,11 @@ class VoicePanelController:
     def shutdown(self) -> None:
         """App close: end the call, stop the bridge this launcher started, and unload every speech model, so
         nothing keeps the GPU. One step failing does not skip the rest, and nothing is raised."""
+        self._cancel_idle_unload()
         steps: list[Callable[[], object]] = [self._stop_moshi_call] if self._talk_thread is not None else []
         steps += [self._stop_prewarm, drop_held_session, lambda: self._stop_owned(kill=False),
-                  SERVER.stop, LLM.stop, ENCODER.stop]
+                  SERVER.stop, LLM.stop, ENCODER.stop,
+                  self._cancel_idle_unload]  # ending the call above started the mic-off timer again
         for step in steps:
             try:
                 step()

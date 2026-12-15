@@ -238,7 +238,8 @@ def test_the_person_writes_to_another_nest_and_its_agent_answers_back(two):
     sent = chat.send(a, "nest:voice", "status of the bots?")
     assert sent["conv"] == "nest:voice" and [r["to"] for r in sent["records"]] == ["bot1"]  # a silo: its gateway
     mine = chat.conversation(a, "nest:voice")["messages"]
-    assert [m["mine"] for m in mine] == [True] and mine[0]["receipt"] == "Delivered"
+    assert [m["mine"] for m in mine] == [True]
+    assert mine[0]["receipt"].startswith("Not awake")  # over there its gateway's chat is not running
     # over there it is a page from planner's person, in the cluster chat it went to, never an alert of theirs
     there = [m for m in chat.messages(b) if m["from_nest"] == "planner"]
     assert there and all(m["conv"] == "cluster:bots" for m in there)

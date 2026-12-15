@@ -18,6 +18,8 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
+from hive_planner import bug_hunt_hosts as hosts_kit
+from hive_planner.bug_hunt_light import is_light_request
 from hive_planner.config import resolve_project_dir
 from hive_planner.contract_adaptation import (
     bounded_neighborhood,
@@ -3343,9 +3345,12 @@ class BugHuntInstall:
     packet_path: Path
     pause_seconds: int = DEFAULT_PAUSE_SECONDS
     files_written: list[str] = field(default_factory=list)
+    hosts: tuple[str, ...] = ("cursor",)
 
     def to_dict(self) -> dict:
         return {
+            "hosts": list(self.hosts),
+            "notes": [hosts_kit.HOSTS[key].note for key in self.hosts if hosts_kit.HOSTS[key].note],
             "root": str(self.root),
             "iterations": self.iterations,
             "pause_seconds": self.pause_seconds,
@@ -3424,6 +3429,8 @@ def is_bug_hunt_request(text: str) -> bool:
     if not text or not str(text).strip():
         return False
     raw = str(text).strip()
+    if is_light_request(raw):
+        return False  # "bug hunt light" is its own, smaller loop
     has_signal = bool(
         _SLASH.search(raw)
         or _COMPOUND.search(raw)
@@ -3682,7 +3689,7 @@ alwaysApply: true
 
 When the user asks to run a bug hunt in any chat on this repo — the message is or clearly requests a bug hunt, including typos and derivatives such as {listed} — read `.cursor/commands/bug-hunt.md` and do one iteration of that script in this turn, then end the turn. If that file is missing, read `scripts/bug-hunt.md`. One iteration is one inference pass. Write the continue file named in that script (`file`, `scenario`, `outcome`, pause, ceiling, committed, consecutive_empty) and end the turn. The stop hook appends the rank row from that continue file. The stop hook waits the script's pause: a positive number of seconds is not skippable, and 0 means it does not wait. Then the hook starts the next inference pass. Do not ask the user to continue. Do not stop after one bug: fix each bug you find in that file as its own commit, up to the script's limit. Do not open a second location in this same turn. End the turn after the iteration. The hook starts the next pass unless a stop condition in the script is met. Do not reply with instructions for how to invoke the command.
 
-Match intent, not only an exact string: "please hunt for bugs", "start hunting bugs", "run a bug-hunt", or "/bug-hunt" are start signals. A question about the command itself (whether it works, where the file is, how to install it) is not a start signal. A request to stop, cancel, pause, skip, disable, or wait for the hunt is not a start signal. A request to review, summarize, audit, or explain the bug hunt script is not a start signal. A message about the hunt's own feature, script, spec, code, results, or changes is not a start signal. "end to end bug hunt" and a start after another clause ("stop explaining and run a bug hunt") are start signals.
+Match intent, not only an exact string: "please hunt for bugs", "start hunting bugs", "run a bug-hunt", or "/bug-hunt" are start signals. A question about the command itself (whether it works, where the file is, how to install it) is not a start signal. A request to stop, cancel, pause, skip, disable, or wait for the hunt is not a start signal. A request to review, summarize, audit, or explain the bug hunt script is not a start signal. A message about the hunt's own feature, script, spec, code, results, or changes is not a start signal. "end to end bug hunt" and a start after another clause ("stop explaining and run a bug hunt") are start signals. "Bug hunt light", "light bug hunt" and other wording that pairs "light" with the hunt is a different loop with its own rule (`.cursor/rules/bug-hunt-light.mdc`), not a start signal for this one.
 """
 
 
@@ -3728,18 +3735,23 @@ def _write_if_needed(path: Path, content: str, *, force: bool) -> bool:
 
 
 def missing_bug_hunt_artifacts(root: Path) -> list[str]:
-    """Relative paths that must exist after a successful install."""
+    """Relative paths that must exist after a successful install, for every host that has a hunt."""
     try:
         target = resolve_bug_hunt_root(root)
     except BugHuntError:
         target = Path(root).resolve()
-    missing: list[str] = []
-    for rel in (COMMAND_REL, RULE_REL, PACKET_REL, SCRIPTS_REL, CONTINUE_HOOK_REL):
-        if not (target / rel).is_file():
-            missing.append(rel.as_posix())
-    for event in ("stop", "beforeSubmitPrompt"):
-        if not _continue_hook_registered(target, event):
-            missing.append(f"{HOOKS_JSON_REL.as_posix()}#{event}:{CONTINUE_HOOK_COMMAND}")
+    hosts = hosts_kit.installed_hosts(target) or ("cursor",)
+    owned = [PACKET_REL, SCRIPTS_REL]
+    if "cursor" in hosts:
+        owned = [COMMAND_REL, RULE_REL, *owned, CONTINUE_HOOK_REL]
+    missing = [rel.as_posix() for rel in owned if not (target / rel).is_file()]
+    if "cursor" in hosts:
+        for event in ("stop", "beforeSubmitPrompt"):
+            if not _continue_hook_registered(target, event):
+                missing.append(f"{HOOKS_JSON_REL.as_posix()}#{event}:{CONTINUE_HOOK_COMMAND}")
+    for key in hosts:
+        if key != "cursor":
+            missing.extend(item for item in hosts_kit.missing_host_files(target, key) if item not in missing)
     return missing
 
 
@@ -3904,6 +3916,7 @@ def _ensure_hunt_gitignore(root: Path) -> bool:
         ".hive/bug-hunt/place-local.json",
         ".hive/bug-hunt/place-local.pending.json",
         ".hive/bug-hunt/donors.json",
+        ".hive/bug-hunt/owner.json",
         "!.hive/bug-hunt/slope-windows.json",
     )
     try:
@@ -3950,11 +3963,23 @@ def install_bug_hunt(
     *,
     pause_seconds: int | None = None,
     force: bool = True,
+    hosts: object = None,
 ) -> BugHuntInstall:
+    """Install the hunt. ``hosts`` are added to the ones already there; with neither, Cursor."""
     count = validate_iterations(iterations)
     pause = validate_pause_seconds(pause_seconds)
     target = resolve_bug_hunt_root(root)
-    _hooks_document(target)
+    try:
+        # The hosts share one hunt, so a new one must not leave the others on an old pause or ceiling.
+        requested = (*hosts_kit.installed_hosts(target), *hosts_kit.parse_hosts(hosts))
+        chosen = tuple(dict.fromkeys(requested)) or ("cursor",)
+        if "cursor" in chosen:
+            _hooks_document(target)
+        for key in chosen:
+            if key != "cursor" and hosts_kit.HOSTS[key].hooks_file:
+                hosts_kit.hooks_document(target, key)
+    except hosts_kit.HostError as exc:
+        raise BugHuntError(str(exc)) from exc
 
     dual_lane, overlay = _prompt_options(target)
     prompt = render_agent_prompt(
@@ -3968,24 +3993,27 @@ def install_bug_hunt(
     packet_path = target / PACKET_REL
     scripts_path = target / SCRIPTS_REL
     written: list[str] = []
-    pairs = (
-        (
-            command_path,
-            render_cursor_command(count, pause_seconds=pause, dual_lane=dual_lane, overlay=overlay),
-            COMMAND_REL,
-        ),
-        (rule_path, render_cursor_rule(), RULE_REL),
-        (packet_path, prompt, PACKET_REL),
-        (scripts_path, prompt, SCRIPTS_REL),
-    )
+    pairs = [(packet_path, prompt, PACKET_REL), (scripts_path, prompt, SCRIPTS_REL)]
+    if "cursor" in chosen:
+        command = render_cursor_command(count, pause_seconds=pause, dual_lane=dual_lane, overlay=overlay)
+        pairs = [(command_path, command, COMMAND_REL), (rule_path, render_cursor_rule(), RULE_REL), *pairs]
     for path, content, rel in pairs:
         if _write_if_needed(path, content, force=force):
             written.append(rel.as_posix())
-    hook_path = target / CONTINUE_HOOK_REL
-    if _write_if_needed(hook_path, render_continue_hook(), force=force):
-        written.append(CONTINUE_HOOK_REL.as_posix())
-    if ensure_continue_hook(target, pause_seconds=pause, iterations=count):
-        written.append(HOOKS_JSON_REL.as_posix())
+    hook_source = render_continue_hook()
+    timeout = max(CONTINUE_HOOK_TIMEOUT, pause + 30)
+    if "cursor" in chosen:
+        if _write_if_needed(target / CONTINUE_HOOK_REL, hook_source, force=force):
+            written.append(CONTINUE_HOOK_REL.as_posix())
+        if ensure_continue_hook(target, pause_seconds=pause, iterations=count):
+            written.append(HOOKS_JSON_REL.as_posix())
+    try:
+        for key in chosen:
+            if key != "cursor":
+                added = hosts_kit.write_host(target, key, hook_source=hook_source, timeout=timeout)
+                written.extend(rel for rel in added if rel not in written)
+    except hosts_kit.HostError as exc:
+        raise BugHuntError(str(exc)) from exc
     if _ensure_hunt_gitignore(target):
         written.append(".gitignore")
     return BugHuntInstall(
@@ -3996,6 +4024,7 @@ def install_bug_hunt(
         rule_path=rule_path,
         packet_path=packet_path,
         files_written=written,
+        hosts=chosen,
     )
 
 

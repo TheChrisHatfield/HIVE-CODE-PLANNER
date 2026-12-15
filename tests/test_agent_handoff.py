@@ -306,3 +306,56 @@ def test_scan_legacy_deployment_clean_unified_project(tmp_path: Path) -> None:
 
     assert not any(item.code == "marketplace_cl_only" for item in report.findings)
     assert not any(item.code == "dual_cl_install" for item in report.findings)
+
+
+def _list_lane(target: Path, feature: str) -> None:
+    from hive_planner.spec_drift import set_active_feature
+
+    assert set_active_feature(RepoPaths(root=target), feature).repaired
+
+
+def test_add_missing_files_creates_the_listed_lanes_files(tmp_path: Path) -> None:
+    source = _hive_source(tmp_path)
+    target = tmp_path / "game"
+    init_project(source, target)
+    _list_lane(target, "Engine_Build")
+    spec = target / "docs" / "specs" / "Engine_Build" / "spec.md"
+    spec.parent.mkdir(parents=True)
+    spec.write_text("my own spec\n", encoding="utf-8")
+
+    init_project(source, target)
+
+    assert validate_unified_handoff(target).missing == []
+    assert spec.read_text(encoding="utf-8") == "my own spec\n"
+
+
+def test_deploy_handoff_creates_the_listed_lanes_files(tmp_path: Path) -> None:
+    from hive_planner.spec_drift import spec_creation_gaps
+
+    source = _hive_source(tmp_path)
+    target = tmp_path / "game"
+    init_project(source, target)
+    _list_lane(target, "Engine Build (v2)")
+
+    deploy_unified_agent_handoff(source, target)
+
+    assert validate_unified_handoff(target).missing == []
+    # A stub must not pass as a written spec.
+    assert spec_creation_gaps(RepoPaths(root=target), "Engine Build (v2)")
+
+
+def test_promote_replaces_only_an_untouched_lane_stub(tmp_path: Path) -> None:
+    from hive_planner.cartridge_promote import _target_writable
+
+    source = _hive_source(tmp_path)
+    target = tmp_path / "game"
+    init_project(source, target)
+    _list_lane(target, "Engine_Build")
+    init_project(source, target)
+    spec = target / "docs" / "specs" / "Engine_Build" / "spec.md"
+    delta = target / "docs" / "delta" / "20_micro" / "Engine_Build.md"
+
+    assert _target_writable(spec, force=False)[0]
+    assert _target_writable(delta, force=False)[0]
+    spec.write_text(spec.read_text(encoding="utf-8") + "my note\n", encoding="utf-8")
+    assert not _target_writable(spec, force=False)[0]

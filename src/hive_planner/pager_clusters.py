@@ -469,7 +469,8 @@ def page_cluster(root: Path, name: str, sender: str, body: str, *, as_cluster: s
     if on_thread is None:  # a reply joins its parent's thread
         parent = pager._lookup(root, kwargs["reply_to"])[1]
         on_thread = parent.get("thread") or parent["id"]
-    pager._thread_gate(root, on_thread, config["timing"])
+    pager._thread_gate(root, on_thread, config["timing"],  # R128: the person's own send is not a loop
+                       to_person=from_slot == pager.OPERATOR_SLOT and kwargs.get("trust") == "human")
     records, skipped = [], []
     for slot in targets:
         try:

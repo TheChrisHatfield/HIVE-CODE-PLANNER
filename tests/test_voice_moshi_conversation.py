@@ -46,6 +46,8 @@ from hive_planner.voice_bot import VoiceBotError
 SR = 24_000
 
 
+SPEECH = 7200  # 0.3 s at 24 kHz: long enough to open a barge-in (R54a)
+
 def _sine(samples: int) -> np.ndarray:
     t = np.arange(samples, dtype=np.float32) / SR
     return (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
@@ -138,6 +140,13 @@ class _FakeSession:
 
     def send_audio(self, _opus):
         raise AssertionError("no mic audio was fed")
+
+
+class _SinkSession:
+    closed = False
+
+    def send_audio(self, _opus):
+        pass
 
 
 def test_model_text_is_transcript_only_not_evidence():
@@ -360,6 +369,8 @@ def test_sounddevice_io_routes_mic_blocks_and_drains_playback():
     in_cb(np.ones((480, 1), dtype=np.float32), 480, None, None)
     block = io.read(timeout=0.5)
     assert block is not None and block.size == 480
+    in_cb(np.zeros((SPEECH, 1), dtype=np.float32), SPEECH, None, None)  # quiet again: full volume (R55a)
+    io.read(timeout=0.5)
     io._barge_in_until = 0.0  # loud mic opened a barge-in hold; end it so playback is under test
 
     out_cb = fake.outputs[0].kwargs["callback"]
@@ -500,9 +511,9 @@ def test_sounddevice_io_barge_in_drops_queued_agent_audio():
     quiet = np.full((480, 1), 0.001, dtype=np.float32)
     in_cb(quiet, 480, None, None)
     assert io.snapshot()["queued_samples"] > 0
-    loud = np.full((480, 1), 0.5, dtype=np.float32)
+    loud = np.full((SPEECH, 1), 0.5, dtype=np.float32)
     assert block_level(np, loud) >= BARGE_IN_LEVEL
-    in_cb(loud, 480, None, None)
+    in_cb(loud, SPEECH, None, None)
     assert io.snapshot()["queued_samples"] == 0
     io.close()
 
@@ -513,9 +524,9 @@ def test_sounddevice_io_conversational_level_still_dumps_agent_audio():
     io.open()
     io.play(np.full(PLAY_PREROLL_SAMPLES, 0.5, dtype=np.float32))
     in_cb = fake.inputs[0].kwargs["callback"]
-    talk = np.full((480, 1), 0.03, dtype=np.float32)
+    talk = np.full((SPEECH, 1), 0.03, dtype=np.float32)
     assert block_level(np, talk) >= BARGE_IN_LEVEL
-    in_cb(talk, 480, None, None)
+    in_cb(talk, SPEECH, None, None)
     assert io.snapshot()["queued_samples"] == 0
     io.close()
 
@@ -565,9 +576,11 @@ def test_sounddevice_io_barge_in_drops_late_play_until_hold_ends():
     io = SoundDeviceIO(sample_rate=SR, sounddevice=fake)
     io.open()
     in_cb = fake.inputs[0].kwargs["callback"]
-    loud = np.full((480, 1), 0.5, dtype=np.float32)
-    in_cb(loud, 480, None, None)
+    io.play(np.full(PLAY_PREROLL_SAMPLES, 0.9, dtype=np.float32))  # R56: there is model speech to interrupt
+    loud = np.full((SPEECH, 1), 0.5, dtype=np.float32)
+    in_cb(loud, SPEECH, None, None)
     assert io.snapshot()["barge_in_hold"] is True
+    assert io.snapshot()["queued_samples"] == 0
     io.play(np.full(PLAY_PREROLL_SAMPLES, 0.9, dtype=np.float32))
     assert io.snapshot()["queued_samples"] == 0
     io._barge_in_until = time.monotonic() - 0.01
@@ -586,10 +599,10 @@ def test_feed_mic_loud_clears_echo_mute_and_blocks_new_mute():
 
     loud = np.full(1920, 0.2, dtype=np.float32)
     quiet = np.zeros(1920, dtype=np.float32)
-    conv = MoshiConversation(_FakeSession())
+    conv = MoshiConversation(_SinkSession())
     conv._reader = _Reader(loud)
     conv._mute_until = time.monotonic() + 5.0
-    conv.feed_mic(np.full(480, 0.5, dtype=np.float32))
+    conv.feed_mic(np.full(SPEECH, 0.5, dtype=np.float32))
     assert conv._mute_until == 0.0
     assert conv.handle_frame(KIND_AUDIO, b"y") is None
     assert conv._mute_until == 0.0
@@ -613,9 +626,9 @@ def test_skip_agent_tail_expires_so_a_new_loud_reply_plays():
         def append_bytes(self, payload):  # noqa: ARG002
             return np.full(1920, 0.2, dtype=np.float32)
 
-    conv = MoshiConversation(_FakeSession())
+    conv = MoshiConversation(_SinkSession())
     conv._reader = _Reader()
-    conv.feed_mic(np.full(480, 0.5, dtype=np.float32))
+    conv.feed_mic(np.full(SPEECH, 0.5, dtype=np.float32))
     conv._barge_in_until = time.monotonic() - 0.01
     conv._skip_agent_until = time.monotonic() - 0.01
     played = conv.handle_frame(KIND_AUDIO, b"n")

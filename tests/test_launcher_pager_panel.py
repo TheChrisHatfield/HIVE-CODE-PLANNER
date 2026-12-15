@@ -89,7 +89,7 @@ def test_snapshot_marks_active_agents_gateways_silos_and_nested_clusters(repo: P
     assert kinds == {"qa": "slot", "core": "cluster"}
     assert next(m for m in outer["members"] if m["name"] == "core")["active"]  # active through nesting
     assert snap["nest"] == {"name": "planner", "enabled": True, "gateway": None, "named": True}
-    assert snap["settings"] == {"self_join": "request", "prune_auto": "safe"}
+    assert snap["settings"] == {"self_join": "request", "prune_auto": "safe", "closed_wake": False, "daily_wake_budget": 200, "full_access": False}
 
 
 def test_snapshot_peers_carry_the_handshake_gap(repo: Path, tmp_path: Path):
@@ -113,7 +113,7 @@ def test_set_options_writes_onboard_and_prune(repo: Path):
 
     pager_onboard.set_options(repo, "onboard", {"self_join": "auto"})
     pager_onboard.set_options(repo, "prune", {"auto": "off"})
-    assert pp.snapshot(repo)["settings"] == {"self_join": "auto", "prune_auto": "off"}
+    assert pp.snapshot(repo)["settings"] == {"self_join": "auto", "prune_auto": "off", "closed_wake": False, "daily_wake_budget": 200, "full_access": False}
     with pytest.raises(pager.PagerError):
         pager_onboard.set_options(repo, "onboard", {"self_join": "sometimes"})
     assert pp.snapshot(repo)["settings"]["self_join"] == "auto"  # a bad value never reaches the file
@@ -211,6 +211,23 @@ def test_clicking_a_member_picks_it_and_add_puts_it_in(panel, repo: Path):
     assert "qa" not in pager.load_config(repo)["clusters"]["core"]["members"]
 
 
+def test_daily_wake_limit_field_saves_number_unlimited_and_refuses_junk(panel, repo: Path):
+    assert panel.wake_limit.get() == "200" and not panel.wake_unlimited.get()
+    panel.wake_limit.set("350")
+    panel.on_save_settings()
+    assert pager.load_config(repo)["timing"]["daily_wake_budget"] == 350
+    panel.wake_unlimited.set(True)
+    panel.on_save_settings()
+    assert pager.load_config(repo)["timing"]["daily_wake_budget"] == 0
+    panel._apply(pp.snapshot(repo), True)
+    assert panel.wake_unlimited.get()
+    panel.wake_unlimited.set(False)
+    panel.wake_limit.set("lots")
+    panel.warnings.clear()
+    panel.on_save_settings()
+    assert panel.warnings and pager.load_config(repo)["timing"]["daily_wake_budget"] == 0
+
+
 def test_create_and_delete_a_cluster(panel, repo: Path):
     panel.new_name.set("crew")
     panel.new_mode.set("any")
@@ -233,6 +250,51 @@ def test_settings_load_and_save(panel, repo: Path):
     config = pager.load_config(repo)
     assert config["onboard"]["self_join"] == "auto" and config["prune"]["auto"] == "full"
     assert config["nest"] == {"name": "hive", "gateway": None, "enabled": False}
+
+
+def test_save_for_all_projects_writes_the_shared_options_everywhere_but_not_the_name_or_full_control(
+        panel, repo: Path, tmp_path: Path, monkeypatch):
+    other = tmp_path / "voice"
+    other.mkdir()
+    (other / pager.CONFIG_NAME).write_text('[nest]\nname = "voice"\n[slots.bot]\n', encoding="utf-8")
+    bare = tmp_path / "bare"
+    bare.mkdir()  # no pager here: it must stay without one
+    said: list[str] = []
+    monkeypatch.setattr(pp.messagebox, "showinfo", lambda title, text, **k: said.append(text))
+    panel.all_roots = lambda: [repo, other, bare, other]  # a folder linked twice is written once
+    panel.self_join.set("auto")
+    panel.prune_auto.set("full")
+    panel.nest_on.set(False)
+    panel.closed_wake.set(True)
+    panel.nest_name.set("typed-here")
+    panel.full_access.set(True)
+    panel.on_save_everywhere()
+    for folder, name in ((repo, "planner"), (other, "voice")):
+        config = pager.load_config(folder)
+        assert config["onboard"]["self_join"] == "auto" and config["prune"]["auto"] == "full"
+        assert config["nest"]["enabled"] is False and config["nest"]["name"] == name  # the name is its own
+    assert not (bare / pager.CONFIG_NAME).exists()
+    assert said and "Saved in 2 project(s)" in said[0] and "1 without a pager config" in said[0]
+    from hive_planner import pager_closed
+    assert not pager_closed.full_access(repo) and not pager_closed.full_access(other)
+
+
+def test_save_for_all_projects_reports_a_project_it_could_not_write_and_still_saves_the_rest(
+        panel, repo: Path, tmp_path: Path):
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / pager.CONFIG_NAME).write_text("[[[not toml", encoding="utf-8")
+    panel.all_roots = lambda: [broken, repo]
+    panel.self_join.set("auto")
+    panel.on_save_everywhere()
+    assert pager.load_config(repo)["onboard"]["self_join"] == "auto"
+    assert panel.warnings and "broken" in panel.warnings[-1] and "Saved in 1 project(s)" in panel.warnings[-1]
+
+
+def test_save_for_all_projects_with_nothing_linked_says_so(panel):
+    panel.all_roots = lambda: []
+    panel.on_save_everywhere()
+    assert panel.warnings and "No linked projects" in panel.warnings[-1]
 
 
 def test_settings_save_is_all_or_nothing_and_a_cleared_name_goes_back_to_the_folder(panel, repo: Path):
@@ -541,3 +603,232 @@ def test_create_with_no_name_asks_for_one(panel, repo: Path):
     panel.on_create()
     assert "Type a name" in str(panel.warnings[-1])
     assert pager.load_config(repo)["clusters"].keys() == before
+
+
+# --- R123: pager blocks in Controls -----------------------------------------------------------------------
+
+
+def _header_buttons(panel) -> list[str]:
+    return [w.cget("text") for row in panel.controls_card.winfo_children() for w in row.winfo_children()
+            if isinstance(w, ttk.Button)]
+
+
+def _quiet_panel(tk_root, repo: Path, monkeypatch, host=None) -> pp.PagerPanel:
+    panel = pp.PagerPanel(lambda: repo)
+    monkeypatch.setattr(panel, "refresh", lambda force=False: None)
+    panel.build_controls(host if host is not None else tk.Frame(tk_root))
+    return panel
+
+
+def test_the_pager_block_folds_and_unfolds(panel):
+    body = panel._body
+    assert body.winfo_manager() == "pack" and panel._fold_button.cget("text") == "▾"
+    panel.on_toggle()
+    assert body.winfo_manager() == "" and panel._fold_button.cget("text") == "▸"
+    assert "Refresh" in _header_buttons(panel)  # the Refresh row stays in view while folded
+    panel.on_toggle()
+    assert body.winfo_manager() == "pack" and panel._fold_button.cget("text") == "▾"
+
+
+def test_a_fold_survives_a_rebuilt_tab(tk_root, repo: Path, monkeypatch):
+    panel = _quiet_panel(tk_root, repo, monkeypatch)
+    panel.on_toggle()
+    panel.build_controls(tk.Frame(tk_root))  # the tab was rebuilt: same panel, new widgets
+    assert panel._body.winfo_manager() == "" and panel._fold_button.cget("text") == "▸"
+
+
+def test_only_the_first_block_has_a_plus_and_only_an_added_block_has_a_cross(tk_root, repo: Path, monkeypatch):
+    plain = _quiet_panel(tk_root, repo, monkeypatch)
+    assert "+" not in _header_buttons(plain) and "✕" not in _header_buttons(plain)
+    first = pp.PagerPanel(lambda: repo)
+    first.add_block = lambda: None
+    monkeypatch.setattr(first, "refresh", lambda force=False: None)
+    first.build_controls(tk.Frame(tk_root))
+    assert "+" in _header_buttons(first) and "✕" not in _header_buttons(first)
+    added = pp.PagerPanel(lambda: repo)
+    added.remove_block = lambda: None
+    monkeypatch.setattr(added, "refresh", lambda force=False: None)
+    added.build_controls(tk.Frame(tk_root))
+    assert "✕" in _header_buttons(added) and "+" not in _header_buttons(added)
+
+
+def test_a_block_whose_folder_is_gone_says_so(tk_root):
+    panel = pp.PagerPanel(lambda: None)
+    panel.no_root_text = "This folder is gone: X"
+    panel.refresh(force=True)
+    assert panel.summary.get() == "This folder is gone: X"
+
+
+def test_pager_folders_are_read_tolerantly(tmp_path: Path):
+    from hive_planner.launcher.config import PAGER_FOLDERS_MAX, _read_pager_folders
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    assert _read_pager_folders([str(a), str(a), 5, "", None, str(b)]) == [str(a.resolve()), str(b.resolve())]
+    assert _read_pager_folders(str(a)) == [str(a.resolve())]
+    assert _read_pager_folders(None) == [] and _read_pager_folders({"x": 1}) == []
+    assert _read_pager_folders([str(tmp_path / "gone")]) == [str((tmp_path / "gone").resolve())]  # kept, not pruned
+    assert len(_read_pager_folders([str(tmp_path / f"f{i}") for i in range(40)])) == PAGER_FOLDERS_MAX
+
+
+def test_pager_folders_survive_a_save_and_a_load(tmp_path: Path, monkeypatch):
+    from hive_planner.launcher.config import load_config, save_config
+
+    cfg_dir = tmp_path / "cfg"
+    cfg_dir.mkdir()
+    monkeypatch.setattr("hive_planner.launcher.config.default_config_dir", lambda: cfg_dir)
+    folder = tmp_path / "proj"
+    folder.mkdir()
+    cfg = load_config()
+    assert cfg.pager_folders == []
+    cfg.pager_folders = [str(folder.resolve())]
+    save_config(cfg)
+    assert load_config().pager_folders == [str(folder.resolve())]
+
+
+@pytest.fixture
+def blocks(tk_root, repo: Path, tmp_path: Path, monkeypatch):
+    """The app's pager block handlers, on a real Tk host, with the dialogs and the config save recorded."""
+    from hive_planner.launcher import app as appmod
+    from hive_planner.launcher.config import LauncherConfig
+
+    monkeypatch.setattr(pp.PagerPanel, "refresh", lambda self, force=False: None)
+    app = appmod.HivePlannerApp.__new__(appmod.HivePlannerApp)
+    app.root = tk_root
+    app.config = LauncherConfig()
+    app._pager_root = lambda: repo
+    app._pager_extras_host = tk.Frame(tk_root)
+    saves: list[list[str]] = []
+    said: list[str] = []
+    picked: list[str] = []
+    monkeypatch.setattr(appmod, "save_config", lambda cfg: saves.append(list(cfg.pager_folders)))
+    monkeypatch.setattr(appmod.filedialog, "askdirectory", lambda **k: picked[-1] if picked else "")
+    monkeypatch.setattr(appmod.messagebox, "showinfo", lambda title, text, **k: said.append(text))
+    monkeypatch.setattr(appmod.messagebox, "showwarning", lambda title, text, **k: said.append(text))
+    other = tmp_path / "other-project"
+    other.mkdir()
+    app.saves, app.said, app.picked, app.other = saves, said, picked, other
+    yield app
+    app._pager_extras_host.destroy()
+
+
+def test_plus_adds_a_folded_block_for_the_picked_folder_and_saves_it(blocks):
+    blocks.picked.append(str(blocks.other))
+    blocks._on_add_pager()
+    folder = str(blocks.other.resolve())
+    assert blocks.config.pager_folders == [folder] and blocks.saves == [[folder]]
+    panel = blocks._pager_extra_panels()[folder]
+    assert panel.collapsed.get() is True and panel._body.winfo_manager() == ""
+    assert panel.title == "Pager — other-project" and panel.title_tip == folder
+    assert "✕" in _header_buttons(panel)
+
+
+def test_plus_refuses_the_active_project_a_repeat_and_a_cancelled_dialog(blocks, repo: Path):
+    blocks._on_add_pager()  # the dialog was cancelled
+    blocks.picked.append(str(repo))
+    blocks._on_add_pager()
+    assert "active project" in blocks.said[-1]
+    blocks.picked.append(str(blocks.other))
+    blocks._on_add_pager()
+    blocks._on_add_pager()
+    assert "already on this page" in blocks.said[-1]
+    assert blocks.config.pager_folders == [str(blocks.other.resolve())] and len(blocks.saves) == 1
+
+
+def test_cross_takes_an_added_block_off_the_page_and_out_of_the_config(blocks):
+    blocks.picked.append(str(blocks.other))
+    blocks._on_add_pager()
+    folder = str(blocks.other.resolve())
+    block = blocks._pager_extra_panels()[folder].controls_card
+    blocks._on_remove_pager(folder)
+    assert blocks.config.pager_folders == [] and blocks.saves[-1] == []
+    assert not block.winfo_exists() and folder not in blocks._pager_extra_panels()
+    assert blocks.other.is_dir()  # the project itself is not touched
+
+
+def test_added_blocks_come_back_with_their_fold_when_the_tab_is_rebuilt(blocks, tk_root):
+    blocks.picked.append(str(blocks.other))
+    blocks._on_add_pager()
+    folder = str(blocks.other.resolve())
+    panel = blocks._pager_extra_panels()[folder]
+    panel.on_toggle()  # unfolded by the person
+    blocks._pager_extras_host.destroy()
+    blocks._pager_extras_host = tk.Frame(tk_root)
+    blocks._mount_pager_extras()
+    assert blocks._pager_extra_panels()[folder] is panel and panel._body.winfo_manager() == "pack"
+    blocks.config.pager_folders.clear()  # the config no longer lists it
+    blocks._mount_pager_extras()
+    assert blocks._pager_extra_panels() == {}
+
+
+def test_an_added_blocks_messages_open_for_its_own_folder(blocks, monkeypatch):
+    from hive_planner.launcher import messages_window
+
+    opened: list = []
+    monkeypatch.setattr(messages_window, "open_messages",
+                        lambda app, key=None, root_of=None: opened.append((key, root_of())))
+    blocks.picked.append(str(blocks.other))
+    blocks._on_add_pager()
+    panel = blocks._pager_extra_panels()[str(blocks.other.resolve())]
+    panel.on_messages()
+    assert opened == [(None, blocks.other.resolve())]
+
+
+def test_a_long_folder_name_is_shortened_in_the_title_and_whole_on_hover(blocks, tmp_path: Path):
+    long_one = tmp_path / ("a-very-long-project-folder-name-" + "x" * 20)
+    long_one.mkdir()
+    blocks.picked.append(str(long_one))
+    blocks._on_add_pager()
+    panel = blocks._pager_extra_panels()[str(long_one.resolve())]
+    assert panel.title.startswith("Pager — a-very-long") and panel.title.endswith("…")
+    assert len(panel.title) <= len("Pager — ") + 28
+    assert panel.title_tip == str(long_one.resolve())
+
+
+def test_buttons_are_live_only_when_there_is_something_to_act_on(panel, repo: Path):
+    """R136: greyed out until an agent or a cluster is selected."""
+    config = repo / pager.CONFIG_NAME  # a chat holds dev; main and qa have none
+    config.write_text(config.read_text(encoding="utf-8").replace("[slots.dev]", '[slots.dev]\nsession = "s-dev"'),
+                      encoding="utf-8")
+    panel.refresh(force=True)
+
+    def off() -> set[str]:
+        panel.draw()
+        buttons = panel._agent_buttons + panel._cluster_buttons + panel._member_buttons
+        return {b.cget("text") for b in buttons if b.instate(["disabled"])}
+
+    member = {"Add to cluster", "Remove from cluster", "Make gateway"}
+    assert panel.title == "Pager — Clusters and Nests"
+    assert off() == {"Disconnect chat", "Remove agent", "Delete cluster"} | member
+    panel.pick.set("dev")
+    assert off() == {"Delete cluster"} | member
+    panel.into.set("outer")
+    assert off() == set()
+    panel.pick.set("core")  # a cluster can be nested, but is not an agent to disconnect
+    assert off() == {"Disconnect chat", "Remove agent"}
+    panel.pick.set("")
+    assert off() == {"Disconnect chat", "Remove agent"} | member
+    for agent in panel.snap["agents"]:
+        panel.pick.set(agent["slot"])  # only an agent that a chat holds can be disconnected
+        assert ("Disconnect chat" in off()) is not agent["bound"], agent["slot"]
+    assert {a["bound"] for a in panel.snap["agents"]} == {True, False}
+    panel.pick.set("de")  # half-typed: neither an agent nor a cluster
+    assert off() == {"Disconnect chat", "Remove agent"} | member
+
+
+def test_a_greyed_button_has_no_hand_and_an_unreadable_pager_shows_no_selection(panel, repo: Path):
+    """R136."""
+    panel.pick.set("dev")
+    panel.draw()
+    delete, remove = panel._cluster_buttons[0], panel._agent_buttons[1]
+    assert str(delete.cget("cursor")) == "" and str(remove.cget("cursor")) == "hand2"
+    assert panel.picked.get().startswith("Selected: dev")
+    (repo / pager.CONFIG_NAME).write_text("[slots\n", encoding="utf-8")
+    panel.refresh(force=True)
+    assert panel.picked.get() == "" and remove.instate(["disabled"])
+    drawings = (panel.agents_canvas, panel.canvas, panel.nest_canvas)
+    assert [str(c.cget("height")) for c in drawings] == ["1", "1", "1"]  # no blank gaps
+    (repo / pager.CONFIG_NAME).write_text("[slots.dev]\n", encoding="utf-8")
+    panel.refresh(force=True)
+    assert all(int(str(c.cget("height"))) > 1 for c in drawings)  # and they open again

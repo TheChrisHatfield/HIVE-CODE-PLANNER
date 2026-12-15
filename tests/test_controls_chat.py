@@ -200,7 +200,7 @@ def test_every_miss_says_why_and_sends_nothing(tmp_path: Path) -> None:
     target = ClaudeChatTarget(sessions)
     assert target.deliver("", repo, "bug hunt") == "not_found" and "Pick a chat" in target.reason
     assert target.deliver("closed-chat", repo, "bug hunt") == "not_found" and "no longer open" in target.reason
-    assert target.deliver(SESSION, repo, "code spec") == "refused" and "Enable" in target.reason
+    assert target.deliver(SESSION, repo, "code spec") == "refused" and "Set up" in target.reason
     state = repo / ".hive" / "bug-hunt" / "continue.json"
     state.parent.mkdir(parents=True, exist_ok=True)
     state.write_text('{"active": true}', encoding="utf-8")

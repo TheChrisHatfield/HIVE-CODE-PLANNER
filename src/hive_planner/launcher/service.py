@@ -1207,6 +1207,45 @@ def detect_active_cursor_project(
     return None
 
 
+def detect_front_ide_project(
+    *,
+    hive_active: str | None = None,
+    windows: list | None = None,
+    workspaces: list[CursorWorkspace] | None = None,
+) -> CursorWorkspace | None:
+    """The project in the front-most IDE window, whichever IDE that is.
+
+    With no IDE window to go by: the project Hive has active, else the most recent one any IDE lists."""
+    from hive_planner.launcher.ide_windows import open_windows, project_names, title_parts
+
+    if windows is None:
+        windows = open_windows()
+    if workspaces is None:
+        workspaces = discover_workspaces()
+    active: CursorWorkspace | None = None
+    if hive_active:
+        try:
+            if Path(hive_active).exists():
+                active = classify_workspace(Path(hive_active))
+        except (OSError, ValueError):
+            active = None
+    names: dict[str, set[str]] = {}  # reading them looks into each folder, so once each
+    for window in windows:
+        parts = title_parts(window.title)
+        # the linked project first, then what this IDE itself opened lately, then what any IDE did
+        own = [w for w in workspaces if w.source == window.key]
+        for item in ([active] if active else []) + own + workspaces:
+            if not item.exists:
+                continue
+            if item.path not in names:
+                names[item.path] = project_names(Path(item.path))
+            if names[item.path] & parts:
+                return item
+    if active is not None:
+        return active
+    return next((item for item in workspaces if item.exists), None)
+
+
 def is_hive_planner_source_repo(root: Path) -> bool:
     pyproject = root / "pyproject.toml"
     if not pyproject.is_file():
@@ -1690,13 +1729,52 @@ def _then_refresh_agent_files(action):
     @functools.wraps(action)
     def run(project_root: Path, *args, **kwargs) -> dict:
         result = action(project_root, *args, **kwargs)
-        if isinstance(result, dict) and result.get("ok"):
+        # Also after a run that failed part-way: the rules it did rewrite are in the project, and
+        # a chat in another IDE would otherwise go on reading the copy of the older text.
+        if isinstance(result, dict) and (result.get("ok") or result.get("files_written")):
             target, error = linked_install_directory(project_root)
             if not error:
                 _refresh_agent_copies(target, result)
         return result
 
     return run
+
+
+def run_repair_missing_handoff_files(config: LauncherConfig, project_root: Path) -> dict:
+    """Self-repair when a project is opened. Never raises: opening must not fail because repair did."""
+    from hive_planner.bootstrap import create_missing_handoff_files
+
+    try:
+        root = resolve_linked_project_root(project_root)
+        if not root:
+            return {"created": [], "warnings": []}
+        created, warnings = create_missing_handoff_files(RepoPaths(root=config.normalized_hive_root()), root)
+    except Exception as exc:  # noqa: BLE001 — reported in the launcher log
+        return {"created": [], "warnings": [f"Could not create missing Hive files: {exc}"]}
+    return {"created": created, "warnings": warnings}
+
+
+def run_create_lane_files(project_root: Path, feature: str) -> dict:
+    """Give a lane just added or selected in the Features window its files (unified handoff only)."""
+    from hive_planner.agent_handoff import AGENT_HANDOFF_UNIFIED, resolve_agent_handoff_mode
+    from hive_planner.bootstrap import ensure_lane_files
+
+    created: list[str] = []
+    warnings: list[str] = []
+    try:
+        if resolve_agent_handoff_mode(project_root) == AGENT_HANDOFF_UNIFIED:
+            ensure_lane_files(project_root, feature, written=created, warnings=warnings)
+    except (OSError, UnicodeError) as exc:
+        warnings.append(f"Active feature files not created: {exc}")
+    return {"created": created, "warnings": warnings}
+
+
+def _handoff_incomplete_error(missing: list[str], warnings: list[str]) -> str:
+    """The missing files, plus why the setup could not create any it skipped."""
+    from hive_planner.bootstrap import LANE_FILES_SKIPPED
+
+    reasons = [warning for warning in warnings if warning.startswith(LANE_FILES_SKIPPED)]
+    return "\n".join([f"Unified handoff incomplete — missing: {', '.join(missing)}", *reasons])
 
 
 @_then_refresh_agent_files
@@ -1765,10 +1843,11 @@ def run_deploy_agent_handoff(
         payload["files_kept"] = list(refresh_stats.get("kept") or [])
         payload["files_unchanged"] = int(refresh_stats.get("unchanged") or 0)
         payload["files_removed"] = sorted(set(refresh_stats.get("removed") or []))
+        payload["added_loops"] = list(refresh_stats.get("added_loops") or [])
         if refresh_stats.get("backup_dir"):
             payload["backup_dir"] = refresh_stats["backup_dir"]
     if not handoff.complete:
-        payload["error"] = f"Unified handoff incomplete — missing: {', '.join(handoff.missing)}"
+        payload["error"] = _handoff_incomplete_error(handoff.missing, warnings)
         payload["handoff"] = {
             "mode": handoff.mode,
             "complete": handoff.complete,
@@ -1883,6 +1962,7 @@ def run_project_bug_hunt_install(
     *,
     iterations: int = 50,
     pause_seconds: int = 10,
+    hosts: object = None,
 ) -> dict:
     """Install the chat-triggered bug-hunt script into a linked project."""
     from hive_planner.bug_hunt import BugHuntError, install_bug_hunt, missing_bug_hunt_artifacts
@@ -1896,6 +1976,7 @@ def run_project_bug_hunt_install(
             iterations=iterations,
             pause_seconds=pause_seconds,
             force=True,
+            **({"hosts": hosts} if hosts else {}),
         )
     except (BugHuntError, OSError) as exc:
         return {"ok": False, "error": str(exc)}
@@ -3094,7 +3175,7 @@ def run_project_init(
 
         payload["cl_runtime"] = resolve_cl_runtime(target)
         if not handoff.complete:
-            payload["error"] = f"Unified handoff incomplete — missing: {', '.join(handoff.missing)}"
+            payload["error"] = _handoff_incomplete_error(handoff.missing, result.warnings)
             payload["handoff"] = {
                 "mode": handoff.mode,
                 "complete": handoff.complete,
@@ -3533,7 +3614,7 @@ def open_in_cursor(project_root: Path, *, config: LauncherConfig | None = None) 
         # an IDE that does not read this kind of project file gets the folder
         target = ide_projects.open_arguments(known, launch_path)
     cmd = [*prefix, *classic, *target]
-    env = os.environ.copy()
+    env = ide_targets.clean_env(dict(os.environ))  # not the variables of an editor Hive was started from
     env.update(extra_env)
     try:
         subprocess.Popen(cmd, cwd=cwd, shell=False, env=env)

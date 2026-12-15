@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -13,6 +14,7 @@ from hive_planner.browser_ext import (
     bundled_extension_dir,
     detect_browsers,
     install_extension,
+    pack_extension_as_crx,
     package_extension,
     read_manifest,
     set_up_for_browser,
@@ -37,10 +39,10 @@ def isolated_env(tmp_path, monkeypatch):
 
 # --- bundle, packaging, install ---------------------------------------------
 
-def test_bundled_manifest_is_mv3_chatgpt_extension():
+def test_bundled_manifest_is_mv3_hive_chat_capture():
     manifest = read_manifest()
     assert manifest["manifest_version"] == 3
-    assert manifest["name"] == "ChatGPT Share to Markdown"
+    assert manifest["name"] == "Hive Chat Capture"
     assert (bundled_extension_dir() / "content" / "content.js").is_file()
 
 
@@ -149,12 +151,23 @@ def test_set_up_opens_extensions_page_and_returns_steps(tmp_path, monkeypatch):
     launched: list[list[str]] = []
     monkeypatch.setattr(browser_ext.subprocess, "Popen", lambda args, **_kw: launched.append(args))
 
-    folder, steps = set_up_for_browser("chrome", detected={"chrome": exe})
+    opened: list[str] = []
+    monkeypatch.setattr(browser_ext.os, "startfile", lambda path: opened.append(str(path)), raising=False)
+
+    folder, guide = set_up_for_browser("chrome", detected={"chrome": exe})
 
     assert launched == [[str(exe), "chrome://extensions"]]
+    assert "chrome://extensions" in guide.steps[0]  # browsers ignore it on the command line, so the user enters it
     assert (folder / "manifest.json").is_file()
-    assert any("Load unpacked" in step for step in steps)
-    assert any("Reload" in step for step in steps)
+    assert any("Load unpacked" in step for step in guide.steps)
+    assert any("Reload" in note for note in guide.notes)
+    assert "Google Chrome is starting" in guide.done
+    assert opened == []  # no File Explorer window: it would cover the browser the user needs next
+
+
+def test_install_guide_numbers_the_steps_and_not_the_notes():
+    guide = browser_ext.InstallGuide(done="Done.", steps=("First.", "Second."), notes=("Mind this.",))
+    assert guide.lines() == ["Done.", "1. First.", "2. Second.", "Mind this."]
 
 
 def test_set_up_reports_browser_start_failure(tmp_path, monkeypatch):
@@ -173,7 +186,7 @@ def test_set_up_reports_browser_start_failure(tmp_path, monkeypatch):
 
 def test_cli_path_install_package(tmp_path, capsys):
     assert main(["browser-ext", "path"]) == 0
-    assert "chatgpt-share-to-markdown" in capsys.readouterr().out
+    assert "hive-chat-capture" in capsys.readouterr().out
     assert main(["browser-ext", "install", "--to", str(tmp_path / "loaded")]) == 0
     assert (tmp_path / "loaded" / "manifest.json").is_file()
     assert main(["browser-ext", "package", "--out", str(tmp_path / "ext.zip")]) == 0
@@ -183,6 +196,19 @@ def test_cli_path_install_package(tmp_path, capsys):
 def test_cli_removed_pages_command_is_gone():
     with pytest.raises(SystemExit):
         main(["browser-ext", "pages"])
+
+
+def test_cli_pack_crx(tmp_path, monkeypatch, capsys):
+    paired: list = []
+    monkeypatch.setattr(browser_ext.subprocess, "run", lambda args, **kw: _fake_pack_run(paired, args, **kw))
+    fake_exe = tmp_path / "chrome.exe"
+    fake_exe.write_text("x")
+    monkeypatch.setattr(browser_ext, "detect_browsers", lambda: {"chrome": fake_exe})
+    assert main(["browser-ext", "pack-crx", "--to", str(tmp_path / "downloads")]) == 0
+    out = capsys.readouterr().out
+    assert "hive-chat-capture-v" in out
+    assert "3. Drag the file onto the page" in out
+    assert (tmp_path / "downloads" / f"hive-chat-capture-v{read_manifest()['version']}.crx").is_file()
 
 
 # --- home button ----------------------------------------------------------------
@@ -280,3 +306,106 @@ def test_a_failed_restore_says_where_the_working_copy_is(tmp_path, monkeypatch):
         install_extension(target)
     monkeypatch.undo()
     assert (tmp_path / "ext.previous" / "manifest.json").is_file()
+
+
+def test_set_up_names_the_version_it_copied(tmp_path, monkeypatch):
+    monkeypatch.setattr(browser_ext.subprocess, "Popen", lambda *_a, **_k: None)
+    fake_exe = tmp_path / "chrome.exe"
+    fake_exe.write_text("x")
+    folder, guide = set_up_for_browser("chrome", {"chrome": fake_exe})
+    assert f"v{read_manifest()['version']}" in guide.done
+    assert read_manifest(folder)["version"] == read_manifest()["version"]
+
+
+# --- pack as .crx, to drag onto a browser's own extensions page -------------
+#
+# These stand in for a real Chromium browser's --pack-extension (a one-shot, no-UI build
+# action; verified once by hand against real Chrome, see docs/specs/browser-extension/
+# tasks.md B26), so the suite does not need a browser installed.
+
+
+def _fake_pack_run(paired_before_pack, args, **_kw):
+    import types
+
+    source = key = None
+    for a in args:
+        if a.startswith("--pack-extension="):
+            source = Path(a.split("=", 1)[1])
+        if a.startswith("--pack-extension-key="):
+            key = Path(a.split("=", 1)[1])
+    assert source is not None
+    paired_before_pack.append((source / "hive-config.json").is_file())
+    key_bytes = key.read_bytes() if key and key.is_file() else b"freshly-generated-key"
+    source.with_suffix(".crx").write_bytes(b"Cr24" + key_bytes[:8])
+    if key is None:
+        source.with_suffix(".pem").write_bytes(b"freshly-generated-key")
+    return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+def test_pack_extension_as_crx_writes_a_versioned_file(tmp_path, monkeypatch):
+    paired = []
+    monkeypatch.setattr(browser_ext.subprocess, "run", lambda args, **kw: _fake_pack_run(paired, args, **kw))
+    fake_exe = tmp_path / "chrome.exe"
+    fake_exe.write_text("x")
+    dest = tmp_path / "downloads"
+    crx, guide = pack_extension_as_crx(dest, detected={"chrome": fake_exe})
+    assert crx == dest / f"hive-chat-capture-v{read_manifest()['version']}.crx"
+    assert crx.is_file()
+    assert paired == [True]  # paired with this Hive before the browser packed it
+    assert crx.name in guide.done and str(dest) in guide.done
+    assert any("Drag the file" in step for step in guide.steps)
+    assert any("not listed in the Chrome Web Store" in note for note in guide.notes)  # said before the user meets it
+
+
+def test_pack_extension_as_crx_reuses_the_signing_key_so_the_id_stays_stable(tmp_path, monkeypatch):
+    paired = []
+    monkeypatch.setattr(browser_ext.subprocess, "run", lambda args, **kw: _fake_pack_run(paired, args, **kw))
+    fake_exe = tmp_path / "chrome.exe"
+    fake_exe.write_text("x")
+    dest = tmp_path / "downloads"
+    crx1, _ = pack_extension_as_crx(dest, detected={"chrome": fake_exe})
+    first_bytes = crx1.read_bytes()
+    crx2, _ = pack_extension_as_crx(dest, detected={"chrome": fake_exe})
+    assert crx2.read_bytes() == first_bytes  # the second pack reused the first's key
+
+
+def test_pack_extension_as_crx_prefers_whichever_chromium_browser_is_found(tmp_path, monkeypatch):
+    used = []
+
+    def fake_run(args, **kw):
+        used.append(args[0])
+        return _fake_pack_run([], args, **kw)
+
+    monkeypatch.setattr(browser_ext.subprocess, "run", fake_run)
+    edge_exe = tmp_path / "msedge.exe"
+    edge_exe.write_text("x")
+    pack_extension_as_crx(tmp_path / "downloads", detected={"chrome": None, "edge": edge_exe})
+    assert used == [str(edge_exe)]
+
+
+def test_pack_extension_as_crx_without_any_browser_refuses(tmp_path):
+    with pytest.raises(BrowserExtError, match="No installed Chromium browser"):
+        pack_extension_as_crx(tmp_path / "downloads", detected=dict.fromkeys(browser_ext.BROWSERS))
+
+
+def test_pack_extension_as_crx_reports_a_packer_failure(tmp_path, monkeypatch):
+    import types
+
+    monkeypatch.setattr(
+        browser_ext.subprocess, "run", lambda *_a, **_k: types.SimpleNamespace(returncode=1, stdout="", stderr="boom")
+    )
+    fake_exe = tmp_path / "chrome.exe"
+    fake_exe.write_text("x")
+    with pytest.raises(BrowserExtError, match="boom"):
+        pack_extension_as_crx(tmp_path / "downloads", detected={"chrome": fake_exe})
+
+
+def test_pack_extension_as_crx_reports_a_launch_failure(tmp_path, monkeypatch):
+    def refuse(*_a, **_k):
+        raise OSError("access denied")
+
+    monkeypatch.setattr(browser_ext.subprocess, "run", refuse)
+    fake_exe = tmp_path / "chrome.exe"
+    fake_exe.write_text("x")
+    with pytest.raises(BrowserExtError, match="Could not run the browser's packer"):
+        pack_extension_as_crx(tmp_path / "downloads", detected={"chrome": fake_exe})

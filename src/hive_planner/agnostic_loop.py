@@ -284,6 +284,12 @@ def _load_state(root: Path) -> dict[str, Any]:
         data["completed"] = _json_count(data.get("completed", 0), 0)
         data["max_cycles"] = _json_count(data.get("max_cycles"), MAX_CYCLES)
         data["hook_index"] = _json_count(data.get("hook_index", 0), 0)
+        if "sequence" in data:  # a step list: names, and its two counts read as numbers
+            names = data["sequence"]
+            if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+                return _fresh_state(root)
+            data["position"] = max(0, _json_count(data.get("position"), 0))
+            data["rounds"] = _json_count(data.get("rounds"), 1)
     except (TypeError, ValueError):
         return _fresh_state(root)
     if data["max_cycles"] < 1:
@@ -340,7 +346,188 @@ def _catalog_refuse(root: Path, action: str) -> tuple[dict[str, Any], int] | Non
     return _payload(False, action=action, blocked_reason=err), 3
 
 
-def arm(root: Path, reward: str, cycles: int) -> tuple[dict[str, Any], int]:
+# A step list the user builds in Controls (controls-cards R16-R19, R24).
+MAX_STEPS = 10
+MAX_ROUNDS = 20
+_SEQUENCE_KEYS = ("sequence", "rounds", "where", "position", "stopped")
+
+# name -> (instruction, may the step change files)
+BUILTIN_STEPS: dict[str, tuple[str, bool]] = {
+    "Review code": ("Read the code and record problems with file and line. Change no files.", False),
+    "Find bugs": ("Find inputs that give a wrong result and record them. Change no files.", False),
+    "Fix findings": ("Fix the problems recorded in the previous review note.", True),
+    "Write tests": ("Add tests for what changed or for the recorded problems.", True),
+    "Run tests": ("Run the project's tests and record what failed. Fix nothing in this step.", False),
+    "Update docs": ("Bring the documentation in line with the code.", True),
+}
+
+
+def step_names(root: Path) -> list[str]:
+    """The built-in steps, then the user's own steps from catalog.json."""
+    own = [name for name, body in _raw_rewards(root).items() if isinstance(body, dict) and body.get("own") is True]
+    return list(BUILTIN_STEPS) + [name for name in own if name not in BUILTIN_STEPS]
+
+
+def _raw_catalog(root: Path) -> dict[str, Any]:
+    path = _catalog_path(root)
+    if not path.is_file():
+        return default_catalog_dict()
+    data = json.loads(_read_text(path))
+    if not isinstance(data, dict):
+        raise ValueError("catalog.json must be a JSON object")
+    return data
+
+
+def _raw_rewards(root: Path) -> dict[str, Any]:
+    try:
+        found = _raw_catalog(root).get("rewards")
+    except (OSError, ValueError, UnicodeError):
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def _step_entry(name: str, rule: str, own: bool) -> dict[str, Any]:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "step"
+    entry: dict[str, Any] = {
+        "hooks": [f"{slug}.{index:02d}" for index in range(10)],
+        "rule": f"{rule} Do only this step. Then review and stop.",
+    }
+    if own:
+        entry["own"] = True
+    return entry
+
+
+def add_own_step(root: Path, name: str, instruction: str) -> str | None:
+    """Keep a step the user wrote. Returns why it was refused, or None."""
+    name, instruction = " ".join(name.split()), " ".join(instruction.split())
+    if not name or not instruction:
+        return "a step needs a name and an instruction"
+    if "," in name or len(name) > 40:
+        return "a step name is up to 40 characters, with no commas"
+    taken = {known.casefold(): known for known in [*BUILTIN_STEPS, *_raw_rewards(root)]}
+    if name.casefold() in taken:  # "run tests" beside "Run tests" is one button too many
+        return f"there is already a step named {taken[name.casefold()]}"
+    error = catalog_problem(root)
+    if error:
+        return error
+    data = _raw_catalog(root)
+    data.setdefault("rewards", {})[name] = _step_entry(name, instruction, True)
+    _write_json(_catalog_path(root), data)
+    return None
+
+
+def remove_own_step(root: Path, name: str) -> bool:
+    if catalog_problem(root):
+        return False
+    data = _raw_catalog(root)
+    body = data.get("rewards", {}).get(name)
+    if not isinstance(body, dict) or body.get("own") is not True:
+        return False
+    del data["rewards"][name]
+    _write_json(_catalog_path(root), data)
+    return True
+
+
+def step_in_use(root: Path, name: str) -> bool:
+    """True while a list with passes left names this step, stopped or not."""
+    state = _load_state(root)
+    total = sequence_total(state)
+    return bool(total) and name in state["sequence"] and state.get("position", 0) < total
+
+
+def ensure_steps(root: Path, names: list[str]) -> None:
+    """Write any built-in step this list uses into the project's catalog."""
+    if catalog_problem(root):
+        return
+    data = _raw_catalog(root)
+    table = data.setdefault("rewards", {})
+    missing = [name for name in names if name in BUILTIN_STEPS and name not in table]
+    for name in missing:
+        table[name] = _step_entry(name, BUILTIN_STEPS[name][0], False)
+    if missing:
+        _write_json(_catalog_path(root), data)
+
+
+def sequence_total(state: dict[str, Any]) -> int:
+    steps = state.get("sequence")
+    if not isinstance(steps, list) or not steps:
+        return 0
+    return len(steps) * _json_count(state.get("rounds"), 1)
+
+
+def sequence_unfinished(state: dict[str, Any]) -> bool:
+    """A step list with passes left that nobody has stopped."""
+    total = sequence_total(state)
+    return bool(total) and not state.get("stopped") and _json_count(state.get("position"), 0) < total
+
+
+def peek_state(root: Path) -> dict[str, Any]:
+    """The saved progress, without writing anything."""
+    return _load_state(root)
+
+
+def arm_sequence(
+    root: Path, steps: list[str], rounds: int, where: str = "", *, replace: bool = False
+) -> tuple[dict[str, Any], int]:
+    def no(reason: str) -> tuple[dict[str, Any], int]:
+        return _payload(False, action="arm", blocked_reason=reason), 3
+
+    refused = _catalog_refuse(root, "arm")
+    if refused:
+        return refused
+    if not 1 <= len(steps) <= MAX_STEPS or len(set(steps)) != len(steps):
+        return no(f"a list has 1 to {MAX_STEPS} different steps")
+    if isinstance(rounds, bool) or not isinstance(rounds, int) or not 1 <= rounds <= MAX_ROUNDS:
+        return no(f"rounds must be 1 to {MAX_ROUNDS}")
+    ensure_steps(root, steps)
+    catalog = load_catalog(root)
+    unknown = [name for name in steps if name not in catalog.rewards]
+    if unknown:
+        return no(f"unknown step {unknown[0]}")
+    state = _load_state(root)
+    if state.get("status") == "running":
+        return no("a step is open — review it, or stop --abandon")
+    if sequence_unfinished(state) and not replace:
+        return no("a step list is unfinished — stop it first, or pass --replace")
+    state.pop("redirect", None)
+    state["completed"] = int(state.get("completed", 0))
+    state.update(
+        sequence=list(steps),
+        rounds=rounds,
+        where=" ".join(where.split()),
+        position=0,
+        stopped=False,
+        status="paused",
+        reward=steps[0],
+        hook=catalog.rewards[steps[0]][0][0],
+        hook_index=0,
+        max_cycles=state["completed"] + len(steps) * rounds,
+    )
+    _save_state(root, state)
+    return _payload(True, action="arm", sequence=list(steps), rounds=rounds, where=state["where"],
+                    total=len(steps) * rounds, pause_seconds=PAUSE_SECONDS), 0
+
+
+def stop(root: Path, *, abandon: bool = False) -> tuple[dict[str, Any], int]:
+    """Begin nothing more. An open step may still be reviewed, unless it is abandoned."""
+    state = _load_state(root)
+    state["stopped"] = True
+    if abandon and state.get("status") == "running":
+        state["status"] = "paused"
+    _save_state(root, state)
+    return _payload(True, action="stop", status=state.get("status"), completed=state.get("completed")), 0
+
+
+def resume(root: Path) -> tuple[dict[str, Any], int]:
+    state = _load_state(root)
+    if not state.get("stopped"):
+        return _payload(False, action="resume", blocked_reason="not stopped"), 3
+    state["stopped"] = False
+    _save_state(root, state)
+    return _payload(True, action="resume", completed=state.get("completed")), 0
+
+
+def arm(root: Path, reward: str, cycles: int, *, replace: bool = False) -> tuple[dict[str, Any], int]:
     refused = _catalog_refuse(root, "arm")
     if refused:
         return refused
@@ -361,8 +548,13 @@ def arm(root: Path, reward: str, cycles: int) -> tuple[dict[str, Any], int]:
             ),
             3,
         )
+    if sequence_unfinished(state) and not replace:
+        return _payload(False, action="arm",
+                        blocked_reason="a step list is unfinished — only begin it, or pass --replace"), 3
     hooks, rule = catalog.rewards[reward]
     state.pop("redirect", None)
+    for key in _SEQUENCE_KEYS:
+        state.pop(key, None)
     state["reward"] = reward
     state["completed"] = int(state.get("completed", 0))
     state["max_cycles"] = state["completed"] + cycles
@@ -391,7 +583,12 @@ def begin(root: Path) -> tuple[dict[str, Any], int]:
         return refused
     catalog = load_catalog(root)
     state = _load_state(root)
-    if state.get("completed", 0) >= _limit(state):
+    if state.get("stopped"):
+        return _payload(False, action="begin", blocked_reason="stopped"), 2
+    total = sequence_total(state)
+    if total and _json_count(state.get("position"), 0) >= total:
+        return _payload(False, action="begin", blocked_reason="sequence complete"), 2
+    if not total and state.get("completed", 0) >= _limit(state):
         return (
             _payload(
                 False,
@@ -411,6 +608,14 @@ def begin(root: Path) -> tuple[dict[str, Any], int]:
             ),
             3,
         )
+    if total:
+        steps = state["sequence"]
+        position = _json_count(state.get("position"), 0)
+        name = steps[position % len(steps)]
+        if name not in catalog.rewards:
+            return _payload(False, action="begin", blocked_reason=f"unknown step {name}"), 3
+        state["reward"] = name
+        state["hook_index"] = (position // len(steps)) % len(catalog.rewards[name][0])
     hooks = _hooks(state, catalog)
     redirect = state.pop("redirect", None)
     if redirect in hooks:
@@ -429,9 +634,27 @@ def begin(root: Path) -> tuple[dict[str, Any], int]:
             hook=state["hook"],
             rule=_rule(state, catalog),
             reward=_reward(state, catalog),
+            **_sequence_fields(state),
         ),
         0,
     )
+
+
+def _sequence_fields(state: dict[str, Any]) -> dict[str, Any]:
+    total = sequence_total(state)
+    if not total:
+        return {}
+    steps = state["sequence"]
+    position = _json_count(state.get("position"), 0)
+    return {
+        "step": state.get("reward"),
+        "step_number": position % len(steps) + 1,
+        "steps": len(steps),
+        "round": position // len(steps) + 1,
+        "rounds": state.get("rounds"),
+        "where": state.get("where") or "",
+        "previous_review": state.get("last_review") or "",
+    }
 
 
 def review(root: Path, note: str) -> tuple[dict[str, Any], int]:
@@ -465,6 +688,9 @@ def review(root: Path, note: str) -> tuple[dict[str, Any], int]:
     )
     hooks = _hooks(state, catalog)
     nxt = (int(state.get("hook_index", 0)) + 1) % len(hooks)
+    total = sequence_total(state)
+    if total:
+        state["position"] = _json_count(state.get("position"), 0) + 1
     state["completed"] = cycle
     state["hook_index"] = nxt
     state["hook"] = hooks[nxt]
@@ -480,7 +706,16 @@ def review(root: Path, note: str) -> tuple[dict[str, Any], int]:
         next_hook=state["hook"] if cycle < _limit(state) else None,
         pause_seconds=PAUSE_SECONDS,
     )
-    if cycle >= _limit(state):
+    if total:
+        done = state["position"] >= total
+        payload["next_hook"] = None
+        if done:
+            payload["blocked_reason"] = "sequence complete"
+            return payload, 2
+    if state.get("stopped"):
+        payload["blocked_reason"] = "stopped"
+        return payload, 2
+    if not total and cycle >= _limit(state):
         payload["blocked_reason"] = "sequence complete"
         return payload, 2
     return payload, 0
@@ -901,6 +1136,9 @@ py -3.11 scripts/agnostic_loop.py choose --arm --cycles 1
 py -3.11 scripts/agnostic_loop.py begin
 py -3.11 scripts/agnostic_loop.py review --note "what this tick did"
 py -3.11 scripts/agnostic_loop.py status
+py -3.11 scripts/agnostic_loop.py arm --steps "Review code,Fix findings" --rounds 3
+py -3.11 scripts/agnostic_loop.py stop
+py -3.11 scripts/agnostic_loop.py resume
 ```
 
 `scripts/trajectory_remap.py` starts the same script. One tick opens one hook, then pauses. Exit 2 means the cycle cap is reached.
@@ -990,6 +1228,8 @@ py -3.11 scripts/agnostic_loop.py observe --reward fill --hit
 py -3.11 scripts/agnostic_loop.py status
 ```
 
+If `.hive/agnostic-loop/state.json` has a `sequence`, do not run `rewards`, `choose`, or `arm`: only `begin`, the step, and `review`.
+
 Same gates: `py -3.11 -m hive_planner agnostic-loop ...`
 
 One tick opens one hook, then pauses (~10 seconds). Exit 2 means the cycle cap is reached.
@@ -1015,6 +1255,10 @@ def render_loop_contract() -> str:
 
 Shared procedure for every reward in `scripts/agnostic_loop.py`. `scripts/trajectory_remap.py` starts that same script. The reward-specific job is in the command that pointed here. Reward tables are `.hive/agnostic-loop/catalog.json`.
 
+## A step list from Controls
+
+If `state.json` has a `sequence`, the user built the list. Never arm, choose, or resume. If `status` is `running`, finish that step and review it. Otherwise run `begin` once and do what its `rule` says, on `where` when it is set. `previous_review` names the note from the step before. A rule that says to change no files means exactly that. Exit 2 from `begin` or `review` means the list is finished or the user stopped it: report that, and do not start a sleeper. Then follow One tick and Wake below, and skip Start.
+
 ## Start
 
 1. Read `.hive/agnostic-loop/state.json`.
@@ -1037,9 +1281,9 @@ Do only the open hook's job. Then:
 py -3.11 scripts/agnostic_loop.py review --note "..."
 ```
 
-Exit 2 and sequence complete mean the cap is reached. That is success. `next_hook` is null. Do not arm another sequence and do not start a sleeper.
+Exit 2 and sequence complete mean the cap is reached. That is success. Do not arm another sequence and do not start a sleeper.
 
-If several wake notifications arrive in one turn, run one cycle. Ignore a late tick from a sleeper that has already been replaced.
+If several wake notifications arrive together, run one cycle for them. A tick that arrives after that cycle's review starts the next cycle, even in the same turn. Ignore a late tick from a sleeper that has already been replaced.
 
 ## Wake
 
@@ -1076,6 +1320,10 @@ def install_agnostic_loop(root: Path) -> list[str]:
     written: list[str] = []
     catalog_path = root / LOOP_DIR / CATALOG_NAME
     if not catalog_path.is_file() or catalog_problem(root):
+        if catalog_path.is_file():  # it may hold the user's own steps: keep a copy
+            kept = catalog_path.with_name(catalog_path.name + ".damaged")
+            kept.write_bytes(catalog_path.read_bytes())
+            written.append(kept.relative_to(root).as_posix())
         _write_json(catalog_path, default_catalog_dict())
         written.append(catalog_path.relative_to(root).as_posix())
     _write_if_changed(root / COMMAND_PATH, render_cursor_command(), root, written)
@@ -1124,8 +1372,16 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
     sub.add_parser("rewards")
     sub.add_parser("status")
     armed = sub.add_parser("arm")
-    armed.add_argument("--reward", required=True)
+    what = armed.add_mutually_exclusive_group(required=True)
+    what.add_argument("--reward")
+    what.add_argument("--steps", help="comma-separated step names, run in order")
     armed.add_argument("--cycles", type=int, default=MAX_CYCLES)
+    armed.add_argument("--rounds", type=int, default=1)
+    armed.add_argument("--where", default="")
+    armed.add_argument("--replace", action="store_true")
+    halt = sub.add_parser("stop")
+    halt.add_argument("--abandon", action="store_true")
+    sub.add_parser("resume")
     sub.add_parser("begin")
     rev = sub.add_parser("review")
     rev.add_argument("--note", required=True)
@@ -1153,7 +1409,15 @@ def main(argv: list[str] | None = None, *, root: Path | None = None) -> int:
             print(json.dumps(sorted(names)))
             return 0
         if args.cmd == "arm":
-            payload, code = arm(root, args.reward, args.cycles)
+            if args.steps is None:
+                payload, code = arm(root, args.reward, args.cycles, replace=args.replace)
+            else:
+                names_in_order = [part.strip() for part in args.steps.split(",") if part.strip()]
+                payload, code = arm_sequence(root, names_in_order, args.rounds, args.where, replace=args.replace)
+            print(json.dumps(payload))
+            return code
+        if args.cmd in {"stop", "resume"}:
+            payload, code = stop(root, abandon=args.abandon) if args.cmd == "stop" else resume(root)
             print(json.dumps(payload))
             return code
         if args.cmd == "begin":

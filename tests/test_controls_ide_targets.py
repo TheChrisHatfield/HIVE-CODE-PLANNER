@@ -15,7 +15,7 @@ from hive_planner.launcher.app import HivePlannerApp
 from hive_planner.launcher.chat_target import execute_controls, outcome_text
 from hive_planner.launcher.claude_chat_delivery import ClaudeChatTarget, other_agents, page_body
 
-TEXT = "bug hunt: read .cursor/commands/bug-hunt.md and run one pass"
+TEXT = "bug hunt: read .cursor/commands/bug-hunt.md and follow it to the end"
 
 
 @pytest.fixture(autouse=True)
@@ -33,6 +33,22 @@ class FakeOpener(ide_targets.Opener):
 
     def which(self, name: str) -> str | None:
         return f"C:/apps/{name}/bin/{name}.cmd" if name in self.programs else None
+
+    # nothing of the computer running the tests: no install folders, editors or windows unless a test says so
+    def locate(self, key: str) -> str | None:
+        return None
+
+    def editors(self) -> list[str]:
+        return []
+
+    def windows(self) -> list:
+        return []
+
+    def focus(self, window) -> bool:
+        return False
+
+    def start(self, key: str, repo: Path) -> str | None:
+        return "not used by this test"
 
     def run(self, args: list[str], cwd: Path) -> None:
         if self.broken:
@@ -176,5 +192,5 @@ def test_entries_with_the_same_name_do_not_replace_each_other() -> None:
 
 def test_the_page_names_the_command_file_by_its_full_path(tmp_path: Path) -> None:
     repo, _ = _project(tmp_path)
-    named = page_body("bug hunt", repo).split("read ")[1].split(" and run")[0]
+    named = page_body("bug hunt", repo).split("read ")[1].split(" and follow")[0]
     assert Path(named).is_absolute() and Path(named).is_file()

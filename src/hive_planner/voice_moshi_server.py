@@ -13,6 +13,7 @@ from __future__ import annotations
 import http.client
 import atexit
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -387,6 +388,31 @@ def personaplex_pythonpath(prior: str, src: str) -> str:
     return os.pathsep.join(kept)
 
 
+def personaplex_stt_tree(prior: str) -> str | None:
+    """First `PYTHONPATH` entry that holds Moshi-RAG's `moshi/stt/local_stt.py`, or None (PP24).
+
+    `prior` is the path before `personaplex_pythonpath` drops the Moshi-RAG tree. Only the STT
+    worker process uses the result; the speech child never gets it on `PYTHONPATH` (PP7).
+    """
+    for entry in str(prior or "").split(os.pathsep):
+        text = entry.strip()
+        if not text:
+            continue
+        try:
+            if (Path(text) / "moshi" / "stt" / "local_stt.py").is_file():
+                return text
+        except OSError:
+            continue
+    return None
+
+
+def personaplex_stt_wanted(environ: Any, cfg: Any) -> bool:
+    """True when the PersonaPlex child should start the STT worker: flag is `1` and retrieval is on."""
+    if str(environ.get("HIVE_STT_WORKER", "")).strip() != "1":
+        return False
+    return bool(getattr(cfg, "retrieval_enabled", True))
+
+
 def q8_missing_env(environ: Any) -> list[str]:
     """Names of the moshi-rag env vars the q8 launcher needs that are unset or blank (C, pre-spawn).
 
@@ -416,12 +442,36 @@ def moshi_child_env(environ: Any, cfg: Any) -> dict[str, str]:
     merged[RETRIEVAL_ENV] = "1" if bool(getattr(cfg, "retrieval_enabled", True)) else "0"
     if str(getattr(cfg, "speech_child", "moshi_q8") or "moshi_q8") == "personaplex":
         src = str(getattr(cfg, "personaplex_src", "") or "").strip()
+        prior_pythonpath = merged.get("PYTHONPATH", "")
         if src and Path(src).is_dir():
-            merged["PYTHONPATH"] = personaplex_pythonpath(merged.get("PYTHONPATH", ""), src)
-        # PersonaPlex has no STT worker; do not inherit the q8 child's HIVE_STT_* flags.
-        merged["HIVE_STT_WORKER"] = "0"
-        for stt_name in ("HIVE_STT_INT8", "HIVE_STT_DEVICE", "HIVE_STT_NO_GRAPH"):
-            merged.pop(stt_name, None)
+            merged["PYTHONPATH"] = personaplex_pythonpath(prior_pythonpath, src)
+        # PersonaPlex_migrate PP24: the STT worker gives RAG the user's words. It runs on the
+        # Moshi-RAG tree in its own process; the speech child's PYTHONPATH stays the working copy,
+        # so that tree is taken off it whatever its folder is called (PP7).
+        stt_tree = personaplex_stt_tree(prior_pythonpath)
+        if stt_tree:
+            merged["PYTHONPATH"] = os.pathsep.join(
+                entry for entry in merged.get("PYTHONPATH", "").split(os.pathsep) if entry and entry != stt_tree
+            )
+        if stt_tree and personaplex_stt_wanted(merged, cfg):
+            merged["HIVE_STT_WORKER"] = "1"
+            merged["HIVE_STT_MOSHI_PATH"] = stt_tree
+            stt_config = str(getattr(cfg, "moshi_model_config", "") or "").strip()
+            if stt_config and Path(stt_config).is_file():
+                merged["HIVE_STT_CONFIG"] = stt_config
+            else:
+                merged.pop("HIVE_STT_CONFIG", None)
+            # The worker makes a `cuda:N` card its only card, so CUDA graphs work there. The
+            # no-graph flag was set for the capture error on a second card and costs 4x the frame time.
+            if re.fullmatch(r"cuda:\d+", str(merged.get("HIVE_STT_DEVICE", "")).strip().lower()):
+                merged.pop("HIVE_STT_NO_GRAPH", None)
+        else:
+            # No worker: do not inherit the q8 child's HIVE_STT_* flags.
+            merged["HIVE_STT_WORKER"] = "0"
+            for stt_name in (
+                "HIVE_STT_INT8", "HIVE_STT_DEVICE", "HIVE_STT_NO_GRAPH", "HIVE_STT_MOSHI_PATH", "HIVE_STT_CONFIG",
+            ):
+                merged.pop(stt_name, None)
         if not bool(getattr(cfg, "retrieval_enabled", True)):
             merged["HIVE_REF_DISABLE"] = "1"
     # GPU selection (Settings gpu_index): CUDA_VISIBLE_DEVICES pins the child to one card. Null is a no-op.
@@ -801,7 +851,7 @@ def _map_encoder_ensure_code(code: str | None) -> str | None:
     return code
 
 
-def ensure_loopback_encoder(cfg: Any, environ: Any) -> str | None:
+def ensure_loopback_encoder(cfg: Any, environ: Any, abort: Callable[[], bool] | None = None) -> str | None:
     """Start the loopback reference encoder when D1 autostart is on. None when HTTP answers.
 
     Does not start llama.cpp. Remote encoder URLs are never spawned.
@@ -838,6 +888,7 @@ def ensure_loopback_encoder(cfg: Any, environ: Any) -> str | None:
         launch=lambda _u: encoder_server_command(cfg, child_env, speech_environ=environ),
         env=child_env,
         cwd=log_dir,
+        abort=abort,  # mic-off must not sit out the encoder load (R58)
     )
     return _map_encoder_ensure_code(code)
 

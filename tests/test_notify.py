@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from hive_planner.notify import MEMORY_CHECK_BODY, NOTICE_TITLE, notify, notifier_script
 
 
@@ -194,3 +196,26 @@ def test_popup_stays_inside_the_primary_work_area() -> None:
     x, y = hive_notify._bottom_right((0, 0, 2560, 1440), 400, 130)
     assert 0 <= x and x + 400 <= 2560
     assert 0 <= y and y + 130 <= 1440
+
+
+@pytest.mark.parametrize(("folder", "frozen", "kept"), [
+    ("gone", False, False),                    # the app was rebuilt and the folder moved
+    ("HivePlannerPortable/tcl", False, False),  # another program's bundled copy
+    ("own/tcl", False, True),
+    ("gone", True, True),                      # the packaged app keeps its own
+])
+def test_popup_ignores_a_stale_tcl_path(tmp_path: Path, monkeypatch, folder: str, frozen: bool, kept: bool) -> None:
+    import os
+    import runpy
+    import sys
+
+    drop = runpy.run_path(str(notifier_script()))["_drop_stale_tk_env"]
+    library = tmp_path / folder
+    if folder != "gone":
+        library.mkdir(parents=True)
+        (library / "init.tcl").write_text("# tcl\n", encoding="utf-8")
+    monkeypatch.setenv("TCL_LIBRARY", str(library))
+    monkeypatch.delenv("TK_LIBRARY", raising=False)
+    monkeypatch.setattr(sys, "frozen", frozen, raising=False)
+    drop()
+    assert ("TCL_LIBRARY" in os.environ) is kept

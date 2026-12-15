@@ -20,7 +20,7 @@ import threading
 import time
 import tomllib
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
@@ -49,7 +49,9 @@ DEFAULTS: dict[str, int] = {
     "serve_interval_s": 5,  # daemon cycle (D15)
     "lock_wait_s": 5,  # per-slot lock bounded retry (R3); LOCK_WAIT_S below when the config does not set it
 }
+UNLIMITED_KEYS = ("daily_wake_budget",)  # timing keys where 0 means no limit (settable in the launcher)
 RATE_WINDOW_S = 600  # wake_rate is per 10 minutes
+WAKE_TURN_MAX_S = 900  # R138: the longest a woken process may work before it can be closed
 HEARTBEAT_STALE_S = 60
 CONFIG_NAME = "hive-pager.toml"
 STORE_SUBDIR = Path(".hive") / "pager"
@@ -66,6 +68,7 @@ MONITOR_MAX_MS = 1800000  # S23: the Monitor tool's effective timeout_ms ceiling
 DEFAULT_WAKE_PATH = "listen"  # W4 stays the v1 idle path (D42)
 SELF_JOIN_MODES = ("off", "request", "auto")  # R103: how chats join; `request` = only when asked
 ONBOARD_DEFAULTS = {"self_join": "request"}
+CLOSED_DEFAULTS = {"wake": False}  # R137: a page to a closed chat runs it in the background
 PRUNE_MODES = ("off", "safe", "full")  # R105: automatic prune scope; `safe` never touches bindings
 PRUNE_DEFAULTS = {"auto": "safe", "every_hours": 24, "idle_days": 14, "keep_closed_days": 7, "history_days": 90}
 CLUSTER_KEYS = ("members", "mode", "display", "silo", "gateway", "opens")  # R106, R107, R117
@@ -181,8 +184,9 @@ def _parse_table(raw: object, table: str, defaults: dict, modes: dict[str, tuple
         if key not in defaults:
             raise PagerError(f"unknown {table} key {key!r}; allowed: {', '.join(defaults)}")
         if key in modes:
-            if value not in modes[key]:
-                raise PagerError(f"{table}.{key} must be one of {', '.join(modes[key])}, got {value!r}")
+            if type(value) is not type(modes[key][0]) or value not in modes[key]:  # 1 == True, but is not it
+                allowed = ", ".join(str(m).lower() if isinstance(m, bool) else m for m in modes[key])
+                raise PagerError(f"{table}.{key} must be one of {allowed}, got {value!r}")
             out[key] = value
         else:
             out[key] = _check_int(f"{table}.{key}", value)
@@ -346,9 +350,15 @@ def parse_config(data: dict) -> dict:
     for key, value in (data.get("timing") or {}).items():
         if key not in DEFAULTS:
             raise PagerError(f"unknown timing key {key!r}")
+        if key in UNLIMITED_KEYS and value == 0 and not isinstance(value, bool):
+            timing[key] = 0  # 0 = no limit
+            continue
+        if key in UNLIMITED_KEYS and not (isinstance(value, int) and not isinstance(value, bool) and value > 0):
+            raise PagerError(f"timing.{key} must be a positive integer, or 0 for no limit, got {value!r}")
         timing[key] = _check_int(f"timing.{key}", value)
     onboard = _parse_table(data.get("onboard"), "onboard", ONBOARD_DEFAULTS, {"self_join": SELF_JOIN_MODES})
     prune = _parse_table(data.get("prune"), "prune", PRUNE_DEFAULTS, {"auto": PRUNE_MODES})
+    closed = _parse_table(data.get("closed_chats"), "closed_chats", CLOSED_DEFAULTS, {"wake": (True, False)})
     slots: dict[str, dict] = {r: {"aliases": [], "display": r.title(), "wake": None, "session": None,
                                   "wake_path": DEFAULT_WAKE_PATH} for r in RESERVED}
     seen_names: dict[str, str] = {r: r for r in RESERVED}  # alias or name -> canonical slot
@@ -395,13 +405,15 @@ def parse_config(data: dict) -> dict:
         if not ident:
             continue
         owner = seen_names.get(ident)
+        if owner == ident:
+            continue  # R130: a leftover slot literally named by this id keeps its name; no chat is locked out
         if owner is None:
             seen_names[ident] = name
         elif owner != name and slots[owner].get("id") != ident:  # the id is another slot's name or alias
             raise PagerError(f"{ident!r} is already used by slot {owner!r}")
     clusters = _parse_clusters(data.get("clusters"), seen_names)
     nest, nests = _parse_nests(data.get("nest"), data.get("nests"))
-    return {"timing": timing, "slots": slots, "_names": seen_names, "onboard": onboard, "prune": prune,
+    return {"timing": timing, "slots": slots, "_names": seen_names, "onboard": onboard, "prune": prune, "closed_chats": closed,
             "clusters": clusters, "nest": nest, "nests": nests,
             "_timing_set": frozenset((data.get("timing") or {}).keys())}
 
@@ -777,9 +789,17 @@ def _global_latest(root: Path) -> dict[str, tuple[str, dict]]:
     return latest
 
 
-def _write_small(path: Path, text: str) -> None:
+def _holds(path: Path, text: str) -> bool:
+    try:
+        return path.read_text(encoding="utf-8") == text
+    except (OSError, ValueError):
+        return False
+
+
+def _write_small(path: Path, text: str, *, keep_same: bool = False) -> None:
     """Replace a small flag file. Windows refuses a replace while a reader holds the file open,
-    so retry briefly, then fall back to an in-place write rather than failing the caller."""
+    so retry briefly, then fall back to an in-place write rather than failing the caller.
+    `keep_same`: a file another reader opens whole is left alone when it already holds this text."""
     path.parent.mkdir(parents=True, exist_ok=True)
     # A temp name unique to this writer: two processes writing the same flag must not share one temp file.
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
@@ -791,7 +811,8 @@ def _write_small(path: Path, text: str) -> None:
                 return
             except PermissionError:
                 time.sleep(0.05)
-        path.write_text(text, encoding="utf-8")  # fallback: the target is held open by a reader
+        if not (keep_same and _holds(path, text)):  # an in-place write shows readers a partial file
+            path.write_text(text, encoding="utf-8")  # fallback: the target is held open by a reader
     finally:
         tmp.unlink(missing_ok=True)  # never leave a temp file behind, whichever path ran
 
@@ -820,6 +841,12 @@ def _notify(root: Path, slot: str, seq: int) -> None:
         _write_small(_state_file(root, slot, "notify"), str(seq))
     except OSError as exc:
         _log(root, "notify_failed", slot=slot, seq=seq, error=str(exc))
+    try:  # R137: a closed chat hears no flag; start it in the background when the project asks for that
+        from hive_planner import pager_closed
+
+        pager_closed.kick(root, slot)
+    except Exception as exc:  # noqa: BLE001 — the page is stored: waking must never report it as failed
+        _log(root, "closed_wake_failed", slot=slot, error=f"{type(exc).__name__}: {exc}"[:300])
 
 
 _command_base: str | None = None  # found once per process: finding it starts an interpreter
@@ -840,17 +867,28 @@ def command_base() -> str:
     return _command_base
 
 
+def woken_root() -> Path | None:
+    """The folder a chat woken with no window open works for (R137), else None."""
+    given = os.environ.get("HIVE_PAGER_ROOT", "")
+    return Path(given) if given and unattended() else None
+
+
 def command_for(root: Path) -> str:
     """The pager command for this folder, as text an agent will run. PowerShell and bash read `$` and backticks
-    inside double quotes (`$(...)` in a folder name would run), so such a path takes single quotes."""
+    inside double quotes (`$(...)` in a folder name would run), so such a path takes single quotes. A woken chat
+    gets no folder in the text: it has it in `HIVE_PAGER_ROOT`, and its leave to run a command cannot spell
+    every folder name."""
+    home = woken_root()
+    if home is not None and home.resolve() == root.resolve():
+        return command_base()
     text = str(root)
     quote = "'" if ("$" in text or "`" in text) and "'" not in text else '"'
     return f"{command_base()} --root {quote}{text}{quote}"
 
 
-def _wake_prompt(root: Path, slot: str) -> str:
+def _wake_prompt(root: Path, slot: str, cmd: str | None = None) -> str:
     """The turn a waking session receives. It names the commands; page bodies are never pasted in (R14)."""
-    cmd = command_for(root.resolve())
+    cmd = cmd or command_for(root.resolve())
     try:  # TL57: the configured wait timeout, as the CLI and the brief use
         wait_s = int(load_config(root)["timing"]["wait_timeout_s"])
     except PagerError:
@@ -986,6 +1024,10 @@ def _drive_slot(root: Path, config: dict, slot: str, entry: dict, procs: dict, r
         owned = None
     if not _unread_for(root, slot):
         if owned is not None:
+            # R138: taking a page clears the unread state before the work is done, so a turn in progress finishes
+            if (owned["sent_at"] is not None and not _turn_done(owned["log"], owned["sent_at"])
+                    and (now - owned["sent_time"]).total_seconds() < WAKE_TURN_MAX_S):
+                return
             _end_wake(owned)
             procs.pop(slot)
             report["ended"] += 1
@@ -1106,6 +1148,8 @@ def _wake_allowed(root: Path, slot: str, timing: dict, now: dt.datetime, wakes: 
     recent = sum(1 for r in records if r["status"] in _WAKE_STATES and _parse(r["ts_utc"]) >= window_start)
     if recent >= timing["wake_rate"]:
         return False
+    if timing["daily_wake_budget"] == 0:  # unlimited: skip the store-wide count
+        return True
     today = now.date()
     unwoken = _other_ide_slots(root)  # R120: their pages wake nobody, so they spend none of the budget
     daily = sum(1 for name, r in _all_records(root)
@@ -1200,14 +1244,30 @@ def _hops(root: Path, thread: str, everything: list[tuple[str, dict]] | None = N
     return len({r.get("cluster") or r["id"] for _, r in records if r.get("thread") == thread} - {batch})
 
 
+def _loop_hops(root: Path, thread: str, everything: list[tuple[str, dict]] | None = None,
+               batch: str | None = None) -> int:
+    """R128: the hops that can be an agent loop: pages between agents since a person last wrote on the thread."""
+    records = _all_records(root) if everything is None else everything
+    first: dict[str, dict] = {}  # each page as sent: a later state of an old page is not a new message
+    for _, rec in records:
+        if rec.get("thread") == thread and (rec["id"] not in first or rec["ts_utc"] < first[rec["id"]]["ts_utc"]):
+            first[rec["id"]] = rec
+    person = max((r["ts_utc"] for r in first.values()
+                  if r.get("from") == OPERATOR_SLOT and r.get("trust") == "human"), default="")
+    return len({r.get("cluster") or r["id"] for r in first.values()
+                if r["ts_utc"] > person and r.get("to") != OPERATOR_SLOT} - {batch})
+
+
 def _thread_gate(root: Path, thread: str, timing: dict, everything: list[tuple[str, dict]] | None = None,
-                 batch: str | None = None, extra_hops: int = 0) -> None:
+                 batch: str | None = None, extra_hops: int = 0, to_person: bool = False) -> None:
     """Refuse a page on a closed thread, or one past its hop limit (escalated once to the operator).
     `extra_hops` are the thread's pages held in another Nest (R108)."""
     everything = _all_records(root) if everything is None else everything
     if _closed(root, thread, everything):
         raise PagerError(f"thread {thread} is closed")
-    if _hops(root, thread, everything, batch) + extra_hops >= timing["hop_limit"]:
+    if to_person:
+        return  # R128: the person is not part of an agent loop
+    if _loop_hops(root, thread, everything, batch) + extra_hops >= timing["hop_limit"]:
         text = f"thread {thread} reached its hop limit; thread paused"
         # once per thread: an agent that retries the refused send must not fill the operator's mailbox
         if not any(r.get("kind") == "escalation" and r.get("body") == text for _, r in everything):
@@ -1249,7 +1309,7 @@ def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
     timing = config["timing"]
     to_slot = resolve_slot(config, to)
     from_slot = _check_slot_name(sender) if from_nest else resolve_slot(config, sender)
-    bound = "" if from_nest else bound_slot()  # R108: the sending process checked its own binding
+    bound = "" if from_nest else bound_slot(root)  # R108: the sending process checked its own binding
     if bound and from_slot != bound:
         raise PagerError(f"HIVE_PAGER_SLOT is {bound!r}; this session may not send as {from_slot!r}")
     if trust not in TRUST_TIERS:
@@ -1286,7 +1346,8 @@ def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
         answering = parent.get("to") == from_slot and parent.get("from") == to_slot
     if cluster is None and not answering:
         silo_check(config, from_slot, to_slot)
-    _thread_gate(root, thread, timing, batch=cluster)  # one store scan serves both thread checks
+    _thread_gate(root, thread, timing, batch=cluster,  # one store scan serves both thread checks
+                 to_person=to_slot == OPERATOR_SLOT or (from_slot == OPERATOR_SLOT and trust == "human"))
     dependency_ready = False
     dependency_dead = False
     if after:
@@ -1308,7 +1369,10 @@ def page(root: Path, to: str, sender: str, body: str, *, kind: str = "page",
         records, _ = read_slot(slot_mailbox(root, to_slot))
         # Only pages the slot itself still has to handle count. Escalated and blocked pages wait on the operator;
         # counting them let unanswered escalations wedge a slot at its limit for good (soak test).
-        depth = sum(1 for r in latest_states(records).values() if r["status"] in SLOT_WORK_STATES)
+        held = (r for r in latest_states(records).values() if r["status"] in SLOT_WORK_STATES)
+        if to_slot == OPERATOR_SLOT:  # R128: the person's inbox is capped per sender, so old alerts and one
+            held = (r for r in held if r["from"] == from_slot)  # noisy agent never silence the others
+        depth = sum(1 for _ in held)
         if depth >= timing["depth_limit"]:
             raise PagerError(f"slot {to_slot!r} is at its depth limit ({timing['depth_limit']}); nothing written")
         # Pending writes also take the store-wide wake lock, so the daily budget holds across slots.
@@ -1416,6 +1480,37 @@ def _check_timeout(timeout: float) -> None:
         raise PagerError(f"timeout must be a number of seconds up to {MAX_SECONDS}, got {timeout}")
 
 
+def _changed_hands(root: Path, slot: str) -> Callable[[], bool]:
+    """R125: a check that turns true once the chat holding `slot` when this was made no longer does. A slot
+    nobody held is never watched. The config is read again only when its file changed, and a read that fails is
+    tried again next time."""
+    def mark() -> tuple | None:
+        try:
+            st = (root / CONFIG_NAME).stat()
+        except OSError:
+            return None
+        return st.st_size, st.st_mtime_ns
+
+    seen = mark()
+    held = load_config(root)["slots"].get(slot, {}).get("session")
+
+    def changed() -> bool:
+        nonlocal seen
+        now = mark()
+        if not held or now == seen:
+            return False
+        try:
+            holder = load_config(root)["slots"].get(slot, {}).get("session")
+        except (PagerError, OSError):
+            return False
+        if holder != held:
+            return True  # the mark is kept, so every later call says the same
+        seen = now
+        return False
+
+    return changed
+
+
 def wait(root: Path, name: str, timeout: float, one: bool = False) -> list[dict]:
     """Block until new pages arrive, then return them and advance the read cursor (R4, R5, R23).
 
@@ -1427,9 +1522,13 @@ def wait(root: Path, name: str, timeout: float, one: bool = False) -> list[dict]
     _, slot = _resolve(root, name)
     deadline = time.monotonic() + timeout
     checked = None
+    moved = _changed_hands(root, slot)
     while True:
+        if moved():
+            return []  # R125: the pages now belong to someone else
         if checked is None or time.monotonic() - checked >= HELD_CHECK_S:
             release_due(root, slot)
+            _beat(root, slot, "waiting")  # for `status` only: the daemon's wakes go by the watcher's heartbeat
             checked = time.monotonic()
         try:
             taken = _take(root, slot, max(0.05, min(_lock_wait_s(root), deadline - time.monotonic())), one)
@@ -1453,7 +1552,11 @@ def wait_reply(root: Path, name: str, page_id: str, timeout: float) -> list[dict
     _check_timeout(timeout)
     _, slot = _resolve(root, name)
     deadline = time.monotonic() + timeout
+    marked = None
     while True:
+        if marked is None or time.monotonic() - marked >= HELD_CHECK_S:
+            _beat(root, slot, "waiting")  # as in `wait`: a chat blocked on a reply is not offline
+            marked = time.monotonic()
         records, _ = read_slot(slot_mailbox(root, slot))
         replies = [r for r in latest_states(records).values()
                    if r.get("reply_to") == page_id and r["status"] in _REPLY_STATES]  # latest state: cancelled is not returned
@@ -1569,6 +1672,7 @@ def status(root: Path, name: str | None = None) -> dict:
         beat = _read_beat(root, slot, "heartbeat")
         from hive_planner.pager_listen import listener_live  # R64, TL40(b): the W4 listener is a reader too
         listening = listener_live(root, slot)
+        blocked = _fresh(_read_beat(root, slot, "waiting"), now)  # R140: a chat blocked in `wait`
         rows.append({
             "slot": slot, "cursor": cursor,
             "unread": sum(1 for r in latest if _unread(r, cursor)),
@@ -1576,9 +1680,9 @@ def status(root: Path, name: str | None = None) -> dict:
             "queued": sum(1 for r in latest if r["status"] == "queued"),
             "overdue": overdue,
             "listener": listening,
-            "offline": slot not in RESERVED and not _fresh(beat, now) and not listening,
+            "offline": slot not in RESERVED and not _fresh(beat, now) and not listening and not blocked,
             "diagnosis": _diagnose(slot, cursor, latest, _fresh(beat, now), now, listening,
-                                   config["slots"].get(slot, {}).get("session")),
+                                   config["slots"].get(slot, {}).get("session"), blocked),
         })
     bound = {row["slot"]: config["slots"][row["slot"]].get("session") for row in rows}
     if any(bound.values()):  # R92, TL78: one session listing per call, only when a slot is bound
@@ -1593,7 +1697,7 @@ def status(root: Path, name: str | None = None) -> dict:
 
 
 def _diagnose(slot: str, cursor: int, latest, watching: bool, now: dt.datetime, listening: bool = False,
-              session: str | None = None) -> str:
+              session: str | None = None, blocked: bool = False) -> str:
     """Why a slot is or is not reachable, in one line. Pages reach an agent only through a reader:
     a `watch` Monitor in the agent's runtime (it prints PAGE lines) or the stop hook. A watcher
     started by this program has no reader, so it is never counted as one."""
@@ -1602,6 +1706,9 @@ def _diagnose(slot: str, cursor: int, latest, watching: bool, now: dt.datetime, 
     records = list(latest)
     unread = sum(1 for r in records if _unread(r, cursor))  # overdue pages are unread too: count once
     from hive_planner import pager_onboard
+    if blocked and not watching:
+        return (f"{unread} unread page(s); the chat is in `wait` and takes them" if unread
+                else "the chat is in `wait`; nothing unread")
     if pager_onboard.is_other_ide(session) and not watching:  # R120: there is no reader to set up
         waiting = f"{unread} page(s) waiting; " if unread else ""
         return (f"{waiting}agent in another IDE: nothing wakes it, it reads pages when it checks "
@@ -1669,12 +1776,17 @@ def watch(root: Path, name: str, timeout: float, emit=None) -> int:
     seen = max((r["seq"] for r in records), default=0)
     deadline = time.monotonic() + timeout
     announced = len(catch_up)
+    moved = _changed_hands(root, slot)
     while time.monotonic() < deadline:
+        if moved():
+            break  # R125: a chat that left the slot is not woken by its old watch
         _beat(root, slot, "heartbeat")
         try:
             records, _ = read_slot(slot_mailbox(root, slot))
         except PagerError:
             records = []  # a corrupt mailbox is reported by status and serve; the watcher keeps its heartbeat
+        if moved():
+            break  # handed over between the last look and this page: the claim belongs to the new holder
 
         for rec in sorted((r for r in records if r["seq"] > seen), key=lambda r: r["seq"]):
             if rec["status"] in ("pending", "overdue") and pager_claims.claim(root, slot, rec, "W1")["won"]:
@@ -1879,9 +1991,53 @@ def import_legacy(root: Path, source: Path) -> dict:
 # --- CLI -------------------------------------------------------------------------
 
 
-def bound_slot() -> str:
-    """The slot this session is bound to (R56), or '' when unbound (the human CLI)."""
-    return os.environ.get("HIVE_PAGER_SLOT", "").strip()
+def chat_session() -> str:
+    """The calling chat's session id, or '' for a person's own terminal."""
+    return (os.environ.get("CLAUDE_CODE_SESSION_ID") or os.environ.get("HIVE_PAGER_SESSION") or "").strip()
+
+
+def unattended() -> bool:
+    """True inside a chat woken with no window (R137). Nobody is there to have said yes."""
+    return bool(os.environ.get("HIVE_PAGER_HEADLESS"))
+
+
+def check_sender(root: Path, sender: str, session: str | None = None) -> None:
+    """R129: a chat sends only under its own name. Checked where a chat comes in (the command line and MCP), not
+    in `page`, which the launcher uses for the person's own messages. A terminal with no chat session is not
+    checked."""
+    session = chat_session() if session is None else session
+    if not session:
+        return
+    config = load_config(root)
+    slot = resolve_slot(config, sender)
+    if config["slots"][slot].get("session") == session:
+        return
+    held = sorted(name for name, body in config["slots"].items() if body.get("session") == session)
+    if held:
+        raise PagerError(f"this chat is slot {held[0]!r} and may not send as {slot!r}: use --from {held[0]}")
+    raise PagerError(f"this chat is not on the pager, so it cannot send as {slot!r}: join first (`join`), then "
+                     "send under your own slot")
+
+
+def bound_slot(root: Path | None = None) -> str:
+    """The slot this session is bound to (R56), or '' when unbound (the human CLI).
+
+    R125: HIVE_PAGER_SLOT is written when the chat starts. With `root` and the chat's session id, a chat that has
+    since moved gets its new slot, and one whose slot now belongs to another chat is refused."""
+    slot = os.environ.get("HIVE_PAGER_SLOT", "").strip()
+    session = os.environ.get("HIVE_PAGER_SESSION", "").strip()
+    if root is None or not slot or not session:
+        return slot
+    slots = load_config(root)["slots"]
+    holder = slots.get(slot, {}).get("session")
+    if holder == session:
+        return slot
+    held = sorted(name for name, body in slots.items() if body.get("session") == session)
+    if held:
+        return held[0]
+    if holder:
+        raise PagerError(f"slot {slot!r} now belongs to another chat; join the pager again to get a slot")
+    return slot  # freed, not taken: still only its own old mail
 
 
 def brief(root: Path, slot: str) -> str:
@@ -1913,9 +2069,9 @@ def brief(root: Path, slot: str) -> str:
     ])
 
 
-def _slot_for_cli(args: argparse.Namespace) -> str:
+def _slot_for_cli(args: argparse.Namespace, root: Path) -> str:
     """Slot binding (R56): read, wait, ack, watch and claim-wake use HIVE_PAGER_SLOT and may not reach another slot."""
-    bound = bound_slot()
+    bound = bound_slot(root)
     given = getattr(args, "slot", None)
     if not bound:
         if given is None:
@@ -2041,6 +2197,14 @@ def main(argv: list[str] | None = None) -> int:
     for seal_p in (join_p, leave_p):
         seal_p.add_argument("--operator-confirm", action="store_true",
                             help="the user said yes to entering or leaving a seal (R115)")
+    slot_p = sub.add_parser("slot", help="empty or remove a slot (R126)")
+    slot_p.add_argument("action", choices=("free", "remove"),
+                        help="free: unbind the chat, keep name and mail. remove: delete the slot")
+    slot_p.add_argument("name")
+    slot_p.add_argument("--force", action="store_true", help="remove it although its chat is running")
+    slot_p.add_argument("--operator-confirm", action="store_true", help="the user said yes")
+    closed_p = sub.add_parser("wake-closed", help="run a closed chat until it has taken its new pages (R137)")
+    closed_p.add_argument("name")
     who_p = sub.add_parser("whoami", help="this chat's agent id, slot and listener (R102)")
     who_p.add_argument("--session", default=None, help="default: CLAUDE_CODE_SESSION_ID")
     sub.add_parser("roster", help="every slot with its agent id, running chat, listener and unread (R102)")
@@ -2104,9 +2268,31 @@ def main(argv: list[str] | None = None) -> int:
     n_onoff.add_argument("--off", action="store_true", help="turn it off")
     hooks_p = sub.add_parser("install-hooks", help="register the chat hooks once per project (R101)")
     hooks_p.add_argument("--shared", action="store_true", help=".claude/settings.json instead of settings.local.json")
+    preset_p = sub.add_parser("preset", help="preset cartridges: Markdown files on how agents work (R139)")
+    psub = preset_p.add_subparsers(dest="action", required=True)
+    psub.add_parser("list", help="this repo's cartridges and which agent holds which")
+    p_load = psub.add_parser("load", help="add a Markdown file to this repo's cartridges")
+    p_load.add_argument("file")
+    p_load.add_argument("--name", help="the cartridge's name (default: from the file's name)")
+    p_send = psub.add_parser("send", help="page a cartridge to an agent or a cluster, as the person")
+    p_send.add_argument("name")
+    p_send.add_argument("target")
+    p_eject = psub.add_parser("eject", help="save a cartridge as a file and take it out of this repo")
+    p_eject.add_argument("name")
+    p_eject.add_argument("file", help="where to save it: a folder or a .md file")
+    for parser_ in (p_load, p_eject):
+        parser_.add_argument("--replace", action="store_true", help="overwrite one of the same name")
+    for parser_ in (p_send, p_eject):
+        parser_.add_argument("--operator-confirm", action="store_true", help="the user said yes")
+    from hive_planner import pager_org
+
+    pager_org.add_parser(sub)
     args = parser.parse_args(argv)
-    root = args.root if args.root is not None else discover_root(Path.cwd())
+    root = args.root if args.root is not None else woken_root() or discover_root(Path.cwd())
     try:
+        if unattended() and (getattr(args, "operator_confirm", False) or getattr(args, "trust", "agent") != "agent"):
+            raise PagerError("this chat was woken with no window open, so the user has not said yes to anything: "
+                             "run it without --operator-confirm or --trust, or leave it for them")
         if args.command == "nest":  # R108
             from hive_planner import pager_nests as nests
             if args.action == "show":
@@ -2170,6 +2356,19 @@ def main(argv: list[str] | None = None) -> int:
                                          operator_confirm=args.operator_confirm)
             _emit(args, True, payload)
             return EXIT_OK
+        if args.command == "slot":  # R126
+            from hive_planner import pager_onboard as onboard
+            if args.action == "free":
+                payload = onboard.free_slot(root, args.name, operator_confirm=args.operator_confirm)
+            else:
+                payload = onboard.remove_slot(root, args.name, force=args.force,
+                                              operator_confirm=args.operator_confirm)
+            _emit(args, True, payload)
+            return EXIT_OK
+        if args.command == "wake-closed":  # R137: started by the page that found the chat closed
+            from hive_planner import pager_closed
+            _emit(args, True, {"turns": pager_closed.run(root, _resolve(root, args.name)[1])})
+            return EXIT_OK
         if args.command == "prune":  # R104
             from hive_planner import pager_prune
             if args.idle_days is not None and args.idle_days <= 0:
@@ -2230,14 +2429,25 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "interval", None) is not None and not args.interval > 0:
             # zero spins the daemon with no pause; a negative sleep raises and stops it on its first cycle
             raise PagerError(f"--interval must be more than 0 seconds, not {args.interval:g}")
+        if args.command == "page":
+            check_sender(root, args.sender)  # R129, before anything is written
         if args.command == "page" and args.sender:
             from hive_planner import pager_onboard
             pager_onboard.note_activity(root, args.sender)  # R120
         if args.command == "brief":
-            print(brief(root, _slot_for_cli(args)))
+            print(brief(root, _slot_for_cli(args, root)))
             return EXIT_OK
         if args.command == "slots":
             payload = _public(load_config(root))
+        elif args.command == "preset":  # R139
+            from hive_planner import pager_presets
+            options = {k: v for k, v in vars(args).items()
+                       if k in ("name", "target", "file", "replace", "operator_confirm")}
+            payload = pager_presets.command(root, args.action, **options)
+        elif args.command == "org":  # R140
+            from hive_planner import pager_org
+
+            payload = pager_org.command(root, args)
         elif args.command == "resolve":
             payload = {"slot": _resolve(root, args.name)[1]}
         elif args.command == "page" and _nest_address(root, args.to):  # R108: another repo's Nest
@@ -2277,7 +2487,7 @@ def main(argv: list[str] | None = None) -> int:
                     if notice:
                         payload["peer_notice"] = notice  # the sender passes this to SendMessage (W6)
         elif args.command in ("wait", "read", "wait-reply", "ack"):
-            slot = _slot_for_cli(args)
+            slot = _slot_for_cli(args, root)
             from hive_planner import pager_onboard
             pager_onboard.note_activity(root, slot)  # R120
             if args.command == "wait":
@@ -2309,7 +2519,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "watch":
             # R56: a bound session watches only its own slot; a W1 claim taken for another slot would
             # leave that slot's own chat unwoken (R97). Resolved before the try: a failure here is not a stop.
-            watch_slot = _resolve(root, _slot_for_cli(args))[1]
+            watch_slot = _resolve(root, _slot_for_cli(args, root))[1]
             try:
                 payload = {"announced": watch(root, watch_slot, args.timeout)}
             finally:  # the Monitor's exit wakes the chat: this line tells the agent to re-arm (WATCH-END)
@@ -2317,7 +2527,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "claim-wake":
             from hive_planner import pager_claims
 
-            payload = pager_claims.claim_wake(root, _slot_for_cli(args), args.id, args.path)  # R56, as watch
+            payload = pager_claims.claim_wake(root, _slot_for_cli(args, root), args.id, args.path)  # R56, as watch
         elif args.command == "serve":
             payload = {"cycles": serve(root, args.interval, args.cycles)}
         elif args.command == "cancel":

@@ -129,7 +129,7 @@ def test_install_hooks_adds_three_once_and_keeps_other_settings(tmp_path: Path):
     path.parent.mkdir()
     path.write_text(json.dumps({"permissions": {"allow": ["Bash(ls)"]}}), encoding="utf-8")
     first = onboard.install_hooks(tmp_path)
-    assert first["added"] == ["Stop", "SessionStart", "UserPromptSubmit"]
+    assert first["added"] == ["Stop", "StopFailure", "SessionStart", "UserPromptSubmit"]
     data = json.loads(path.read_text(encoding="utf-8"))
     assert data["permissions"] == {"allow": ["Bash(ls)"]}
     stop = data["hooks"]["Stop"][0]["hooks"][0]
@@ -148,7 +148,7 @@ def test_install_hooks_keeps_hooks_registered_by_hand(tmp_path: Path):
                                                    "args": ["x/scripts/pager_session_hook.py", "session-start", "a"]}]}]}}
     path.write_text(json.dumps(hand), encoding="utf-8")
     result = onboard.install_hooks(tmp_path)
-    assert result["kept"] == ["Stop", "SessionStart"] and result["added"] == ["UserPromptSubmit"]
+    assert result["kept"] == ["Stop", "SessionStart"] and result["added"] == ["StopFailure", "UserPromptSubmit"]
 
 
 def test_install_hooks_adds_no_local_copy_of_hooks_in_the_shared_file(tmp_path: Path):
@@ -476,7 +476,7 @@ def test_the_fallback_interpreter_is_what_the_settings_file_records(tmp_path: Pa
     onboard.install_hooks(tmp_path)
     settings = json.loads(onboard.settings_path(tmp_path).read_text(encoding="utf-8"))
     hooks = [h for events in settings["hooks"].values() for entry in events for h in entry["hooks"]]
-    assert len(hooks) == 3
+    assert len(hooks) == 4
     assert {h["command"] for h in hooks} == {sys.executable}
     assert all(h["args"][0].endswith(".py") for h in hooks)  # no launcher flag in front of the script
     assert onboard.hooks_installed(tmp_path)
@@ -490,4 +490,3 @@ def test_a_windowless_python_is_swapped_for_the_console_one_beside_it(tmp_path: 
     (tmp_path / "python.exe").unlink()  # no console sibling: leave it as it is
     assert onboard._console_python(str(tmp_path / "pythonw.exe")) == str(tmp_path / "pythonw.exe")
     assert onboard._console_python("/usr/bin/python3") == "/usr/bin/python3"
-

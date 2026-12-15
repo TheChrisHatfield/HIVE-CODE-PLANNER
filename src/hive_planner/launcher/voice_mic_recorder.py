@@ -10,6 +10,7 @@ Declared under the `voice` extra in pyproject.toml.
 
 from __future__ import annotations
 
+import array
 import io
 import threading
 import wave
@@ -69,6 +70,19 @@ class WavMicRecorder:
         except Exception as exc:  # PortAudioError, ValueError for an unknown device name, etc.
             raise OSError(f"could not open microphone {device or 'default'}: {exc}") from exc
         self._stream = stream
+
+    def peek(self) -> bytes:
+        """What has been recorded so far, as WAV. Recording goes on."""
+        with self._lock:
+            pcm = b"".join(self._chunks)
+        return _wav_bytes(pcm)
+
+    def level(self) -> float:
+        """The loudest sample of the newest block, 0 to 1: for a level meter."""
+        with self._lock:
+            chunk = self._chunks[-1] if self._chunks else b""
+        samples = array.array("h", chunk[: len(chunk) // 2 * 2])
+        return min(1.0, max(map(abs, samples), default=0) / 32767)
 
     def stop(self) -> bytes:
         stream, self._stream = self._stream, None

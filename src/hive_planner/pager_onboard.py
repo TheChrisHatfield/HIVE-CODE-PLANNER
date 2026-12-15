@@ -1,6 +1,6 @@
 """One-command onboarding for hive-pager (spec pager_system, R101).
 
-- `install-hooks`, once per project: registers the three chat hooks (idle listener, session start, turn trace)
+- `install-hooks`, once per project: registers the chat hooks (idle listener on Stop and StopFailure, session start, turn trace)
   in .claude/settings.local.json. One registration serves every chat, because each hook picks the slot bound
   to its own session (R75). Hooks already present are kept, never duplicated.
 - `join <name>`, once per chat: binds the slot to the calling chat's session id (CLAUDE_CODE_SESSION_ID, which
@@ -30,8 +30,10 @@ from . import pager
 from .hidden_process import hidden_process_kwargs
 
 SESSION_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")  # written into TOML and shell lines: no quotes or spaces
+LISTENER = ("pager_listen_hook.py", [], {"asyncRewake": True, "timeout": 43200})
 HOOK_SCRIPTS = {
-    "Stop": ("pager_listen_hook.py", [], {"asyncRewake": True, "timeout": 43200}),
+    "Stop": LISTENER,
+    "StopFailure": LISTENER,  # R83: a turn that ends on an API error fires this instead of Stop
     "SessionStart": ("pager_session_hook.py", ["session-start"], {"timeout": 15}),
     "UserPromptSubmit": ("pager_session_hook.py", ["turn"], {"timeout": 15}),
 }
@@ -283,9 +285,15 @@ def set_options(root: Path, table: str, values: dict) -> dict:
 
 
 def save_settings(root: Path, *, self_join: str, prune_auto: str, nest_enabled: bool,
-                  nest_name: str | None) -> dict:
+                  nest_name: str | None, closed_wake: bool | None = None,
+                  daily_wake_budget: int | None = None) -> dict:
     """The launcher's Pager settings in one write (R110): all of them land, or none does. `nest_name` None keeps
-    the name, "" removes it (the Nest is then called after its folder)."""
+    the name, "" removes it (the Nest is then called after its folder). `daily_wake_budget` None keeps what the
+    file says, 0 means unlimited, any other number is the wakes a day."""
+    if daily_wake_budget is not None and (isinstance(daily_wake_budget, bool) or not isinstance(daily_wake_budget, int)
+                                          or daily_wake_budget < 0):
+        raise pager.PagerError(f"daily wake limit must be 0 (unlimited) or a positive whole number, "
+                               f"got {daily_wake_budget!r}")
     if nest_name:
         pager._check_slot_name(nest_name)
     with pager._slot_lock(root, _CONFIG_LOCK):
@@ -295,7 +303,41 @@ def save_settings(root: Path, *, self_join: str, prune_auto: str, nest_enabled: 
         text = set_key_text(text, "nest", "", "enabled", "true" if nest_enabled else "false")
         if nest_name is not None:
             text = set_key_text(text, "nest", "", "name", toml_str(nest_name) if nest_name else None)
+        if closed_wake is not None:  # R137; None keeps what the file says
+            text = set_key_text(text, "closed_chats", "", "wake", "true" if closed_wake else "false")
+        if daily_wake_budget is not None:
+            text = set_key_text(text, "timing", "", "daily_wake_budget", str(daily_wake_budget))
         return _write_config(root, text)  # checked whole before the file is replaced
+
+
+def save_settings_everywhere(roots: list[Path], *, self_join: str, prune_auto: str, nest_enabled: bool,
+                             closed_wake: bool | None = None, daily_wake_budget: int | None = None) -> dict:
+    """The shared Pager settings written into every project in `roots` that already has a pager config.
+    Left alone, because they belong to one project: the Nest name and full control. A project that cannot be
+    written is reported and the rest still get theirs. Returns `saved`, `skipped` (no pager config here) and
+    `failed` (folder, reason)."""
+    saved: list[str] = []
+    skipped: list[str] = []
+    failed: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for root in roots:
+        try:
+            key = str(Path(root).resolve())
+        except OSError:
+            key = str(root)
+        if key in seen:  # one folder reached through two links is written once
+            continue
+        seen.add(key)
+        if not (Path(root) / pager.CONFIG_NAME).is_file():
+            skipped.append(key)
+            continue
+        try:
+            save_settings(Path(root), self_join=self_join, prune_auto=prune_auto, nest_enabled=nest_enabled,
+                          nest_name=None, closed_wake=closed_wake, daily_wake_budget=daily_wake_budget)
+            saved.append(key)
+        except (pager.PagerError, OSError) as exc:
+            failed.append((key, str(exc)))
+    return {"saved": saved, "skipped": skipped, "failed": failed}
 
 
 def _read_text(root: Path) -> str:
@@ -472,6 +514,8 @@ def join(root: Path, name: str | None, session: str, *, force: bool = False, aut
         if new["slots"].get(name, {}).get("session") != session:
             raise pager.PagerError(f"the binding for {name!r} did not take; check {pager.CONFIG_NAME}")
     _touch_activity(root, name)
+    if holder != session:  # R125: unread pages announced to an earlier chat are announced again to this one
+        _rewake(root, name)
     pager._log(root, "join", slot=name, id=ident, session=session, created=canonical is None, moved_from=others,
                auto=auto, **({"took_over": holder} if holder and holder != session else {}))
     return {"slot": name, "id": ident, "session": session, "created": canonical is None, "moved_from": others,
@@ -582,6 +626,106 @@ def leave(root: Path, session: str, *, operator_confirm: bool = False) -> list[s
     for slot in held:
         pager._log(root, "leave", slot=slot, session=session)
     return held
+
+
+def _rewake(root: Path, slot: str) -> None:
+    from . import pager_claims
+
+    try:
+        records, _ = pager.read_slot(pager.slot_mailbox(root, slot))
+        cursor = pager.read_cursor(root, slot)
+        pager_claims.forget(root, {r["id"] for r in pager.latest_states(records).values()
+                                   if pager._unread(r, cursor)})
+    except (pager.PagerError, OSError):
+        pass  # a wake hint: the join itself is done
+
+
+# --- empty or remove a slot (R126) -------------------------------------------------
+
+
+def _known_slot(config: dict, name: str) -> str:
+    slot = pager.resolve_slot(config, name)
+    if slot in pager.RESERVED:
+        raise pager.PagerError(f"the {slot} slot is the pager's own and cannot be emptied or removed")
+    return slot
+
+
+def _need_yes(operator_confirm: bool, what: str) -> None:
+    if not operator_confirm:
+        raise pager.PagerError(f"permission needed: this {what}. That is the user's decision: ask them, and only "
+                               "after they say yes run it again with --operator-confirm")
+
+
+def free_slot(root: Path, name: str, *, operator_confirm: bool = False) -> dict:
+    """Unbind whatever chat holds the slot. The slot, its mail and its cluster places stay."""
+    with pager._slot_lock(root, _CONFIG_LOCK):
+        config = pager.load_config(root)
+        slot = _known_slot(config, name)
+        session = config["slots"][slot].get("session")
+        if not session:
+            raise pager.PagerError(f"slot {slot!r} is already empty")
+        _need_yes(operator_confirm, f"disconnects the chat that holds slot {slot!r}")
+        _write_config(root, set_session_text(_read_text(root), slot, None))
+    pager._log(root, "slot_free", slot=slot, session=session)
+    return {"freed": slot}
+
+
+def _without_slot(text: str, config: dict, slot: str) -> str:
+    """The config text with the slot's table gone and no cluster or gateway still naming it."""
+    names = {key for key, owner in config["_names"].items() if owner == slot}
+    text = remove_table_text(text, slot)
+    for cluster, body in config["clusters"].items():
+        if slot in body["members"]:
+            listed = [m for m in body["members"] + body["children"] if m != slot]
+            literal = "[" + ", ".join(toml_str(m) for m in listed) + "]"
+            text = set_key_text(text, "clusters", cluster, "members", literal)
+        if body["gateway"] == slot:
+            text = set_key_text(text, "clusters", cluster, "gateway", None)
+    if config["nest"]["gateway"] in names:
+        text = set_key_text(text, "nest", "", "gateway", None)
+    return text
+
+
+def remove_slot(root: Path, name: str, *, operator_confirm: bool = False, force: bool = False) -> dict:
+    """Delete a slot: out of the config, every cluster and gateway; its open pages are cancelled and its files
+    retired. A slot whose chat is running is refused without `force`."""
+    from . import pager_claims, pager_prune
+
+    with pager._slot_lock(root, _CONFIG_LOCK):
+        config = pager.load_config(root)
+        slot = _known_slot(config, name)
+        _need_yes(operator_confirm, f"removes slot {slot!r} and cancels its unhandled pages")
+        session = config["slots"][slot].get("session")
+        if session and not force and pager.session_live(session):
+            raise pager.PagerError(f"slot {slot!r} belongs to a chat that is running now; free it first, "
+                                   "or pass --force")
+        text = _without_slot(_read_text(root), config, slot)
+        if slot in parse_edited(text)["slots"]:
+            raise pager.PagerError(f"cannot remove slot {slot!r}: it is not written as a [slots.{slot}] section in "
+                                   f"{pager.CONFIG_NAME}, so nothing was changed. Remove it from the file by hand")
+        _write_config(root, text)
+    cancelled = []
+    try:
+        records, _ = pager.read_slot(pager.slot_mailbox(root, slot))
+        for rec in list(pager.latest_states(records).values()):
+            if rec["status"] in pager.OPEN_STATES and pager._transition_if(
+                    root, slot, rec["id"], pager.OPEN_STATES, "cancelled") is not None:
+                cancelled.append(rec["id"])
+                pager._block_dependents(root, rec["id"])
+    except (pager.PagerError, OSError) as exc:  # a damaged mailbox is retired as it is
+        pager._log(root, "slot_remove_cancel_failed", slot=slot, error=str(exc))
+    pager_claims.forget(root, set(cancelled))
+    from hive_planner import pager_presets
+
+    pager_presets.clear(root, slot)  # R139: a new agent of this name starts with no preset
+    left = []
+    for path in pager_prune._slot_files(root, slot):
+        try:
+            pager_prune._retire_file(root, path)
+        except OSError:
+            left.append(path.name)  # held open this instant: the next prune takes it
+    pager._log(root, "slot_remove", slot=slot, cancelled=cancelled, left=left)
+    return {"removed": slot, "cancelled": cancelled}
 
 
 # --- hooks ------------------------------------------------------------------------
@@ -762,7 +906,7 @@ def hooks_installed(root: Path) -> bool:
 
 
 def install_hooks(root: Path, *, shared: bool = False) -> dict:
-    """Register the three chat hooks once per project; hooks already present are kept (R101). A hook whose
+    """Register the chat hooks once per project; hooks already present are kept (R101). A hook whose
     script path no longer exists is pointed at this checkout."""
     path = settings_path(root, shared)
     try:
@@ -861,6 +1005,8 @@ def _put(dest: Path, wanted: bytes, keep_old=None) -> str | None:
 
 GUIDE_RULE_REL = Path(".cursor") / "rules" / "hive-pager.mdc"
 GUIDE_COMMAND_REL = Path(".cursor") / "commands" / "hive-pager.md"
+# Zed reads no rule folder, but loads project skills from here (in a trusted project); so do Codex and others
+GUIDE_SKILL_REL = Path(".agents") / "skills" / "hive-pager" / "SKILL.md"
 COMMAND_NOTE = "command.txt"  # in the store, which git ignores: this computer's pager command, one line
 
 _GUIDE_RULE = """\
@@ -882,7 +1028,8 @@ The pager lets the coding agents working in this project message each other, whi
    `python3 -m hive_planner.pager roster`. `PAGER` is that line without `roster`.
 3. If none runs and you have Hive Planner's MCP tools, use them instead of commands: `pager_join`,
    `pager_whoami`, `pager_roster`, `pager_wait`, `pager_page`, `pager_ack`, `pager_leave`. Give `root` as this
-   project's folder.
+   project's folder. Leave `timeout` out
+   of `pager_wait`: your IDE cuts a long call off, and a page taken by then is lost to you.
 4. If nothing works, say so and ask the user to press Home > Update in Hive Planner. Do not guess.
 
 Once one command has worked, every card and brief the pager prints names the full command to run next.
@@ -911,7 +1058,8 @@ Report the line that starts with `joined:`. It holds your slot name, which other
 ## Other commands
 
 - `PAGER roster`: who is on the pager.
-- `PAGER page <agent or cluster> --from <slot> --body "..."`: send a message.
+- `PAGER page <agent or cluster> --from <slot> --body "..."`: send a message. `--from` is always your own
+  slot: never send under another agent's name.
 - `PAGER cluster list`: groups of agents that are paged by one name.
 - `PAGER leave` (another IDE: add `--session ide-<name>`): take this chat off the pager. Its mail stays.
 """
@@ -926,15 +1074,22 @@ each one from its card.
 """
 
 
+# the rule's own text under the header a skill needs: one set of instructions for every agent
+_GUIDE_SKILL = _GUIDE_RULE.replace("---\ndescription: ", "---\nname: hive-pager\ndescription: ", 1).replace(
+    "\nalwaysApply: false\n", "\n", 1)
+
+
 def install_guides(root: Path, keep_old=None) -> dict[str, str]:
     """Put the pager's instructions for agents in any IDE into a project (R124): a rule an agent picks up when
-    the pager comes up, and a command to ask for it by name. They are written where Cursor reads them, which is
+    the pager comes up, a command to ask for it by name, and the same text as a skill for agents that read
+    `.agents/skills`. They are written where Cursor reads them, which is
     also the source Hive copies into every other IDE's own format (`launcher.ide_agent_files`). Returns what was
     written: path -> `added` or `updated`. Hive's own checkout keeps its developer rule."""
     if scripts_dir().parent.resolve() == root.resolve():
         return {}
     done = {}
-    for rel, text in ((GUIDE_RULE_REL, _GUIDE_RULE), (GUIDE_COMMAND_REL, _GUIDE_COMMAND)):
+    for rel, text in ((GUIDE_RULE_REL, _GUIDE_RULE), (GUIDE_COMMAND_REL, _GUIDE_COMMAND),
+                      (GUIDE_SKILL_REL, _GUIDE_SKILL)):
         change = _put(root / rel, text.encode("utf-8"), keep_old)
         if change:
             done[rel.as_posix()] = change

@@ -1,6 +1,7 @@
 """Listener that wakes an idle chat when a page arrives (spec pager_system, D19).
 
-A Stop hook runs this with asyncRewake, so it starts when an agent turn ends and blocks in the background.
+A Stop hook (and a StopFailure hook, for a turn that ends on an API error, R83) runs this with asyncRewake,
+so it starts when an agent turn ends and blocks in the background.
 When an unread page for the bound slot arrives it writes the page lines to stderr and returns 2. Claude Code
 turns exit 2 into a wake of the idle session, and the wake text tells the agent to run `wait`.
 Otherwise it returns 0 at its deadline.
@@ -100,6 +101,24 @@ def slot_for_session(root: Path, hint: str, session_id: str) -> str:
     return bound[0] if bound else hint
 
 
+def _holds(root: Path, slot: str, session_id: str) -> bool | None:
+    """R125: does this chat still hold the slot on this wake path? None when the config cannot be read just now:
+    a half-saved file must not end the listener, and is read again on the next look."""
+    try:
+        body = pager.load_config(root)["slots"].get(slot) or {}
+    except (pager.PagerError, OSError):
+        return None
+    return body.get("session") == session_id and body.get("wake_path", pager.DEFAULT_WAKE_PATH) == "listen"
+
+
+def _config_mark(root: Path) -> tuple | None:
+    try:
+        st = (root / pager.CONFIG_NAME).stat()
+    except OSError:
+        return None
+    return st.st_size, st.st_mtime_ns
+
+
 def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: TextIO,
            poll: float = POLL_S, clock=time.monotonic, agent_id: str = "", prompt_id: str = "",
            input_keys: tuple[str, ...] = ()) -> int:
@@ -119,6 +138,8 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
     bound = config["slots"][slot].get("session")
     if not bound or not session_id or bound != session_id:
         return end("unbound", 0)  # not this slot's session: no wake
+    if os.environ.get("HIVE_PAGER_HEADLESS"):
+        return end("headless", 0)  # R137: a background turn ends; a listener would hold it open
     if agent_id:
         return end("subagent", 0)  # a subagent's or teammate's Stop: the main agent's own Stop starts the listener
     if config["slots"][slot].get("wake_path", pager.DEFAULT_WAKE_PATH) != "listen":
@@ -132,22 +153,32 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
     me = os.getpid()
 
     prior = _json_read(beat)
-    if time.time() - _number(prior, "at") < BEAT_STALE_S and prior.get("pid") != me:
+    if (time.time() - _number(prior, "at") < BEAT_STALE_S and prior.get("pid") != me
+            and prior.get("session", session_id) == session_id):  # R125: another chat's leftover is no cover
         return end("other_listener", 0)  # a live listener already covers this slot
 
-    woke = int(_number(_json_read(state), "woke_seq"))
+    saved = _json_read(state)
+    # R125: what was announced to the chat that held the slot before has not been announced to this one
+    woke = int(_number(saved, "woke_seq")) if saved.get("session", session_id) == session_id else 0
     pager._log(root, "listen_start", slot=slot, session=session_id, pid=me, keys=sorted(input_keys), **trace)
     deadline = clock() + seconds
     try:
         noted = False
         beat_at = None
         seen = None
+        config_mark = None
         while clock() < deadline:
+            mark = _config_mark(root)
+            if mark != config_mark:  # R125: left, moved, taken over or removed: this chat is not woken any more
+                holds = _holds(root, slot, session_id)
+                if holds is False:
+                    return end("unbound", 0)
+                config_mark = mark if holds else None
             # R98, D45: a live watch does not stop the listener (a killed watch leaves a fresh-looking beat for
             # up to 60 s); the wake claim (R97) gives one wake. The first sighting is noted for the trace only.
             now = clock()
             if beat_at is None or now - beat_at >= BEAT_EVERY_S:  # TL86: beat and trace look once per beat
-                pager._write_small(beat, json.dumps({"pid": me, "at": time.time()}))
+                pager._write_small(beat, json.dumps({"pid": me, "at": time.time(), "session": session_id}))
                 beat_at = now
                 pager.release_due(root, slot)  # a page held by the wake limit wakes the chat once it is due
                 if not noted and reader_live(root, slot):
@@ -163,11 +194,13 @@ def listen(root: Path, slot_name: str, session_id: str, *, seconds: float, out: 
             except pager.PagerError:
                 fresh = []  # a corrupt mailbox is reported by status; keep listening
             if fresh:
+                if _holds(root, slot, session_id) is False:  # left between the look and the page arriving
+                    return end("unbound", 0)
                 # R100: one page per wake, like a pager. The oldest page this listener wins the claim for (R97)
                 # is announced; the rest stay unannounced, so the next listener wakes the chat for the next one.
                 won = next((rec for rec in fresh if pager_claims.claim(root, slot, rec, "W4", **trace)["won"]), None)
                 woke = won["seq"] if won else fresh[-1]["seq"]
-                pager._write_small(state, json.dumps({"woke_seq": woke}))
+                pager._write_small(state, json.dumps({"woke_seq": woke, "session": session_id}))
                 if won:
                     more = sum(1 for rec in fresh if rec["seq"] > woke)
                     out.write(f"Take it with: {pager.command_for(root)} wait {slot} --one\n")

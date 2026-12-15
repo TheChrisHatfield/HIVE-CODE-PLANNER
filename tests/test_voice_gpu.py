@@ -11,6 +11,7 @@ import pytest
 from hive_planner import voice_moshi as vm
 from hive_planner.config import RepoPaths
 from hive_planner.launcher.voice_panel_controller import CODE_GPU_CALL_ACTIVE, CODE_GPU_SAVED, VoicePanelController
+from hive_planner.voice_gpu_budget import RuntimePrefs
 from hive_planner.voice_bot import VoiceBotConfig, VoiceBotError, load_voice_bot_config, voice_bot_config_path
 from hive_planner.voice_gpu import GpuInfo, apply_gpu_env, gpu_env_overlay, gpu_refusal, list_gpus, parse_nvidia_smi
 from hive_planner.voice_moshi_server import moshi_child_env
@@ -520,7 +521,11 @@ def test_every_gpu_refusal_has_spoken_text():
         assert "ype the instruction" in vm.MOSHI_SPOKEN[code]
 
 
-def test_prestart_notice_says_what_is_wrong_and_does_not_promise_a_retry(tmp_path):
+def test_prestart_notice_says_what_is_wrong_and_does_not_promise_a_retry(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "hive_planner.voice_gpu_budget.load_prefs",
+        lambda _root: RuntimePrefs(keep_voice_ready=True),
+    )
     ctl = VoicePanelController(lambda: tmp_path)
     notices: list[str] = []
     ctl._add_notice = notices.append  # type: ignore[method-assign]

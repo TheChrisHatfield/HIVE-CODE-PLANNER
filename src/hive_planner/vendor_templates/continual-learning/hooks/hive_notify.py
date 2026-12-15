@@ -128,11 +128,26 @@ def _foreground_work_area() -> tuple[int, int, int, int] | None:
     return int(work.left), int(work.top), int(work.right), int(work.bottom)
 
 
+def _drop_stale_tk_env() -> None:
+    """Ignore TCL_LIBRARY/TK_LIBRARY left behind by the packaged app.
+
+    A hook or editor started from HIVE Planner inherits them. Once that folder
+    moves, Tk cannot start and the popup turns into a dialog that never closes.
+    """
+    if getattr(sys, "frozen", False):
+        return
+    for key, marker in (("TCL_LIBRARY", "init.tcl"), ("TK_LIBRARY", "tk.tcl")):
+        raw = os.environ.get(key)
+        if raw and ("hiveplannerportable" in raw.lower() or not os.path.isfile(os.path.join(raw, marker))):
+            del os.environ[key]
+
+
 def _tk_popup(title: str, body: str, seconds: int, repo: str | None = None) -> None:
     if sys.platform == "win32":
         import ctypes
 
         ctypes.windll.user32.SetProcessDPIAware()
+    _drop_stale_tk_env()
     # Tk becomes the foreground window, so the monitor is read before Tk().
     work = _foreground_work_area()
     import tkinter as tk

@@ -18,6 +18,7 @@ from hive_planner.launcher.service import run_setup_agent_files, run_update_link
 HIVE = Path(__file__).resolve().parents[1]
 RULE = ".cursor/rules/hive-pager.mdc"
 COMMAND = ".cursor/commands/hive-pager.md"
+SKILL = ".agents/skills/hive-pager/SKILL.md"
 
 
 @pytest.fixture(autouse=True)
@@ -126,7 +127,7 @@ def test_the_script_runs_the_pager_with_nothing_installed(tmp_path: Path) -> Non
 
 def test_the_guides_are_written_once_and_an_edited_one_is_handed_back_first(tmp_path: Path) -> None:
     kept: list[Path] = []
-    assert pager_onboard.install_guides(tmp_path, kept.append) == {RULE: "added", COMMAND: "added"}
+    assert pager_onboard.install_guides(tmp_path, kept.append) == {RULE: "added", COMMAND: "added", SKILL: "added"}
     assert pager_onboard.install_guides(tmp_path, kept.append) == {} and kept == []
     rule = tmp_path / RULE
     rule.write_bytes(rule.read_bytes().replace(b"\n", b"\r\n"))  # line endings alone are not a change
@@ -149,6 +150,16 @@ def test_the_rule_tells_an_agent_in_any_ide_how_to_start() -> None:
         assert needed in text, needed
     assert "alwaysApply: false" in text and text.startswith("---\ndescription: hive-pager")
     assert pager_onboard.GUIDE_RULE_REL.as_posix() in pager_onboard._GUIDE_COMMAND
+
+
+def test_the_guide_is_also_a_skill_zed_can_load(tmp_path):
+    pager_onboard.install_guides(tmp_path)
+    text = (tmp_path / SKILL).read_text(encoding="utf-8")
+    header, body = text.removeprefix("---\n").split("\n---\n", 1)
+    fields = dict(line.split(": ", 1) for line in header.splitlines())
+    assert fields["name"] == "hive-pager" == Path(SKILL).parent.name
+    assert set(fields) == {"name", "description"} and len(fields["description"]) <= 1024
+    assert body == pager_onboard._GUIDE_RULE.split("\n---\n", 1)[1]
 
 
 def test_the_command_note_holds_this_computers_command_and_follows_a_change(monkeypatch, tmp_path: Path) -> None:

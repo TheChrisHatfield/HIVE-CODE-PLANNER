@@ -127,18 +127,32 @@ def wrap_stt_get_moshi(orig_get_moshi: Callable[..., Any], int8: bool, quantize:
 # ---------------------------------------------------------------------------
 
 
-async def _pump_words(stt: Any, out_q: Any) -> None:
-    """Forward every word the STT yields to the main process, in order."""
+async def _pump_words(stt: Any, out_q: Any, plain: bool = False) -> None:
+    """Forward every word the STT yields to the main process, in order.
+
+    `plain` sends only the word's text as a `str`. A main process on another `moshi` tree
+    (PersonaPlex_migrate PP24) cannot unpickle the upstream message class.
+    """
     async for msg in stt:
-        out_q.put((_WORD, msg))
+        if not plain:
+            out_q.put((_WORD, msg))
+            continue
+        text = getattr(msg, "text", None)
+        if isinstance(text, str) and text:
+            out_q.put((_WORD, text))
 
 
-async def run_worker_loop(in_q: Any, out_q: Any, make_stt: Callable[[Callable[[float], None]], Any]) -> None:
+async def run_worker_loop(
+    in_q: Any,
+    out_q: Any,
+    make_stt: Callable[[Callable[[float], None]], Any],
+    plain_words: bool = False,
+) -> None:
     """Consume commands from `in_q` and drive one STT object.
 
     `in_q.get` and `out_q.put` are blocking calls (`queue.Queue` or `multiprocessing.Queue`).
     `make_stt(vad_callback)` builds the STT object once. Errors are reported on `out_q` and the
-    loop keeps running, so one bad frame does not kill the worker.
+    loop keeps running, so one bad frame does not kill the worker. `plain_words`: see `_pump_words`.
     """
     loop = asyncio.get_running_loop()
     stt = make_stt(lambda value: out_q.put((_VAD, float(value))))
@@ -152,7 +166,7 @@ async def run_worker_loop(in_q: Any, out_q: Any, make_stt: Callable[[Callable[[f
         try:
             if kind == _START:
                 await stt.start_up()
-                pump = asyncio.ensure_future(_pump_words(stt, out_q))
+                pump = asyncio.ensure_future(_pump_words(stt, out_q, plain_words))
             elif kind == _AUDIO:
                 await stt.send_audio(payload)
             elif kind == _STOP:
@@ -304,11 +318,33 @@ def start_stt_worker(spec: dict[str, Any], ready_timeout: float = READY_TIMEOUT_
     proc = ctx.Process(target=worker_entry, args=(in_q, out_q, spec), name="hive-stt-worker", daemon=True)
     proc.start()
     handle = WorkerHandle(in_q, out_q)
-    if not handle.wait_ready(ready_timeout):
-        proc.terminate()
-        raise RuntimeError(f"stt worker not ready after {ready_timeout:.0f}s")
+    wait_worker_ready(handle, proc, ready_timeout)
     handle._process = proc  # type: ignore[attr-defined]
     return handle
+
+
+READY_POLL_S = 0.5
+
+
+def wait_worker_ready(
+    handle: WorkerHandle,
+    proc: Any,
+    ready_timeout: float = READY_TIMEOUT_S,
+    poll_s: float = READY_POLL_S,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    """Return once the worker reports ready. Raise at once if it died, or after `ready_timeout`.
+
+    A worker that fails while loading (bad device, missing model) never reports ready. Waiting the
+    whole timeout for it held the speech child's start for minutes (PersonaPlex_migrate PP24).
+    """
+    deadline = clock() + ready_timeout
+    while not handle.wait_ready(poll_s):
+        if not proc.is_alive():
+            raise RuntimeError(f"stt worker exited while loading (exit code {proc.exitcode})")
+        if clock() >= deadline:
+            proc.terminate()
+            raise RuntimeError(f"stt worker not ready after {ready_timeout:.0f}s")
 
 
 PARENT_WATCH_INTERVAL_S = 1.0
@@ -346,14 +382,69 @@ def install_parent_guard() -> threading.Thread | None:
     return start_parent_watchdog(parent.is_alive, lambda: os._exit(0))
 
 
+def use_moshi_tree(root: str, modules: Any = None, path: list[str] | None = None) -> None:
+    """Make `import moshi` in this process resolve to the tree at `root` (PersonaPlex_migrate PP24).
+
+    A spawned worker starts with its parent's `sys.path`. The PersonaPlex speech child runs on its
+    working copy, which has no `stt/`; the worker needs the Moshi-RAG tree. Putting `root` first
+    selects it. Refuses when `moshi` is already imported: two trees in one process is the mix PP7 bans.
+    """
+    mods = sys.modules if modules is None else modules
+    if any(name == "moshi" or name.startswith("moshi.") for name in list(mods)):
+        raise RuntimeError("moshi is already imported; the STT worker cannot switch its source tree")
+    if not (Path(root) / "moshi" / "stt" / "local_stt.py").is_file():
+        raise RuntimeError(f"no moshi/stt/local_stt.py under {root}")
+    target = sys.path if path is None else path
+    while root in target:
+        target.remove(root)
+    target.insert(0, root)
+
+
+def pin_worker_to_card(device: str, environ: Any = None, modules: Any = None) -> str:
+    """Make `cuda:N` this process's only card and return the device name to use there (`cuda:0`).
+
+    CUDA graph capture fails on a second visible card ("operation not permitted when stream is
+    capturing"), and without graphs one STT frame took 302 to 324 ms against an 80 ms frame
+    (measured 2026-12-12, PersonaPlex_migrate PP24). As the only visible card, graphs work.
+    Must run before CUDA starts in this process; if it already has, `device` is returned unchanged.
+    N counts in the inherited `CUDA_VISIBLE_DEVICES` list when that list is long enough,
+    otherwise it is the card's own index (the encoder child reads `--cuda-device` the same way).
+    """
+    env = os.environ if environ is None else environ
+    match = re.fullmatch(r"cuda:(\d+)", str(device).strip().lower())
+    if match is None:
+        return device
+    torch_mod = (sys.modules if modules is None else modules).get("torch")
+    if torch_mod is not None and torch_mod.cuda.is_initialized():
+        logger.warning("STT worker: CUDA already started, cannot pin to %s", device)
+        return device
+    index = int(match.group(1))
+    visible = [entry.strip() for entry in str(env.get("CUDA_VISIBLE_DEVICES", "")).split(",") if entry.strip()]
+    env["CUDA_VISIBLE_DEVICES"] = visible[index] if index < len(visible) else str(index)
+    if not str(env.get("CUDA_DEVICE_ORDER", "")).strip():
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    return "cuda:0"
+
+
 def worker_entry(in_q: Any, out_q: Any, spec: dict[str, Any]) -> None:
-    """Spawned-process entry point. Must stay importable at module top level."""
+    """Spawned-process entry point. Must stay importable at module top level.
+
+    Optional spec keys (PersonaPlex_migrate PP24): `moshi_path` selects the `moshi` tree this
+    process imports; `plain_words` sends words to the main process as `str`; `pin_device` makes
+    the STT card this process's only card (see `pin_worker_to_card`).
+    """
     install_parent_guard()  # R42: do not outlive the q8 server, even if it is force-killed
+    stt_device = stt_device_override() or spec["device"]
+    if spec.get("pin_device"):
+        stt_device = pin_worker_to_card(stt_device)  # before torch can start CUDA
     import safetensors.torch as st
 
     scripts_dir = str(spec["scripts_dir"])
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
+    moshi_path = str(spec.get("moshi_path") or "").strip()
+    if moshi_path:
+        use_moshi_tree(moshi_path)  # before anything below imports moshi
     import moshi_q8_server as q8  # the launcher's loader patches live there
 
     if stt_no_graph_enabled():
@@ -378,8 +469,6 @@ def worker_entry(in_q: Any, out_q: Any, spec: dict[str, Any]) -> None:
 
     # LocalSpeechToText loads its own LM through get_moshi. Freeze it the same way the launcher does.
     orig_moshi = loaders.CheckpointInfo.get_moshi
-    override = stt_device_override()
-    stt_device = override or spec["device"]
     on_cpu = stt_device == "cpu"
     # int8 is CUDA-only (bitsandbytes), so CPU mode always loads the STT LM unquantized.
     use_int8 = stt_int8_enabled() and not on_cpu
@@ -397,7 +486,7 @@ def worker_entry(in_q: Any, out_q: Any, spec: dict[str, Any]) -> None:
             spec["mimi"],
             spec["tokenizer"],
             lora_weights=None,
-            config_path=spec["config"],
+            config_path=spec.get("config") or None,
         )
         mimi = info.get_mimi(device=stt_device)
         mimi.eval()
@@ -405,4 +494,4 @@ def worker_entry(in_q: Any, out_q: Any, spec: dict[str, Any]) -> None:
             param.requires_grad_(False)
         return LocalSpeechToText(mimi=mimi, device=stt_device, vad_callback=vad_callback, dtype=stt_dtype)
 
-    asyncio.run(run_worker_loop(in_q, out_q, build))
+    asyncio.run(run_worker_loop(in_q, out_q, build, plain_words=bool(spec.get("plain_words"))))

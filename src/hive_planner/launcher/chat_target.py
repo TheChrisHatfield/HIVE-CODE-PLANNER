@@ -27,6 +27,7 @@ EXECUTE_PHRASES = {
     "Bug hunt": "bug hunt",
     "CodeSpec": "code spec",
     "Agnostic loop": "agnostic loop",
+    "Bug hunt light": "bug hunt light",
 }
 
 

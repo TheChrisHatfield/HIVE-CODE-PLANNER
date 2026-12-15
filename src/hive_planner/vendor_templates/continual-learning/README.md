@@ -3,7 +3,7 @@
 Hive-patched fork of [cursor/plugins/continual-learning](https://github.com/cursor/plugins/tree/main/continual-learning) for symbiotic deploy with Hive Planner and Spec Kit.
 
 **Deploy path:** `.cursor/plugins/hive-continual-learning/`  
-**Contract:** [docs/cl-spec-integration.md](../../../../docs/cl-spec-integration.md)
+**Contract:** [docs/cl-spec-integration.md](../../../docs/cl-spec-integration.md)
 
 ## Hive patches (CL-1–CL-6)
 
@@ -25,7 +25,7 @@ Unified bootstrap copies this plugin to `.cursor/plugins/hive-continual-learning
 
 Same upstream architecture: `stop` hook → `continual-learning` skill → `agents-memory-updater` subagent.
 
-When a memory check is due, the stop hook returns `{}` and starts `hooks/hive_notify.py`. That opens a desktop popup over whatever IDE is in front. It does not submit a chat prompt, so the model is not handed a new subject. `py -3.11 -m hive_planner notify --body "..."` raises the same popup from any script.
+When a memory check is due, the stop hook returns `{}` and starts `hooks/hive_notify.py`. That opens a desktop popup over whatever IDE is in front. It does not submit a chat prompt, so the model is not handed a new subject. The popup does not run the memory update either: type `/continual-learning` in the chat to run it. `py -3.11 -m hive_planner notify --body "..."` raises the same popup from any script.
 
 When `agents-propose --apply` or `agents-apply` saves facts to `AGENTS.md`, a second popup lists them, shortened, so you can see what was remembered. Set `HIVE_MEMORY_POPUP=0` to turn that one off.
 

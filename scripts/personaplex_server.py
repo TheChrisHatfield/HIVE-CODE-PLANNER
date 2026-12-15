@@ -1,7 +1,8 @@
 """Launch the PersonaPlex working-copy `moshi.server` (PP-T8).
 
 Hive starts this file when `speech_child=personaplex`. Do not edit `moshi_q8_server.py`.
-NVIDIA argv only: no `--q8`, `--config`, or `--max-reference-tokens`. No STT / loop probe.
+NVIDIA argv only: no `--q8`, `--config`, or `--max-reference-tokens`. No loop probe.
+Speech-to-text runs only as the Hive worker process when `HIVE_STT_WORKER=1` (PP24).
 Keep log prefixes `q8 step` / `q8 recv` for hive_inspect_audio (G180).
 """
 
@@ -113,6 +114,82 @@ def enable_cuda_tf32(torch_mod) -> None:
         return
 
 
+RAG_LOGGERS = ("moshi.inference_utils", "moshi.reference", "moshi.llm")
+# Per-token and per-step lines: several a second while someone talks. Kept out of the log.
+RAG_LOG_SKIP = ("[Display ", "[Buffered ", "[Buffer] ", "remaining in user turn")
+
+
+def show_rag_log_lines(stream=None) -> None:
+    """Print the working copy's turn and reference INFO lines to the child's log (PP24).
+
+    Only `moshi.server` had a handler, so `[VAD]`, `[RAG]` and `[Reference]` lines were never
+    written and a reference could start or fail with no trace. Idempotent.
+    """
+    import logging
+
+    if getattr(show_rag_log_lines, "_installed", False):
+        return
+    handler = logging.StreamHandler(stream if stream is not None else sys.stdout)
+    handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+    handler.addFilter(lambda record: not any(skip in record.getMessage() for skip in RAG_LOG_SKIP))
+    for name in RAG_LOGGERS:
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+    show_rag_log_lines._installed = True
+
+
+def stt_worker_spec(args: argparse.Namespace, environ) -> dict:
+    """Spec for Hive's STT worker process (PP24).
+
+    The worker imports the Moshi-RAG `moshi` tree named by `HIVE_STT_MOSHI_PATH`; this process keeps
+    the working copy (PP7). Only Mimi is built from these paths (the STT LM comes from its own repo),
+    and the PersonaPlex Mimi file is the same file Moshi-RAG uses. Words come back as plain strings.
+    """
+    return {
+        "scripts_dir": str(Path(__file__).resolve().parent),
+        "q8": str(args.moshi_weight),
+        "mimi": str(args.mimi_weight),
+        "tokenizer": str(args.tokenizer),
+        "config": str(environ.get("HIVE_STT_CONFIG", "") or "").strip() or None,
+        "device": str(args.device),
+        "hf_repo": None,
+        "moshi_path": str(environ.get("HIVE_STT_MOSHI_PATH", "") or "").strip(),
+        "plain_words": True,
+        "pin_device": True,
+    }
+
+
+def start_stt_worker_for_personaplex(args: argparse.Namespace, environ, *, start=None, install=None) -> bool:
+    """Start the STT worker and install it on working-copy `stt_turns` (PP24). True when installed.
+
+    Off unless `HIVE_STT_WORKER=1` and `HIVE_STT_MOSHI_PATH` is set. A failed start is logged and
+    speech is served without user words: RAG then starts no reference (spec G288), the call still works.
+    """
+    from hive_planner.voice_moshi_stt_worker import (
+        install_stt_worker,
+        start_stt_worker,
+        stt_worker_enabled,
+    )
+
+    if not stt_worker_enabled(environ):
+        return False
+    spec = stt_worker_spec(args, environ)
+    if not spec["moshi_path"]:
+        print("q8 stt worker failed: HIVE_STT_MOSHI_PATH is not set; RAG has no user words", flush=True)
+        return False
+    from moshi.inference_utils import stt_turns
+
+    try:
+        handle = (start or start_stt_worker)(spec)
+    except Exception as exc:
+        print(f"q8 stt worker failed: {exc!r}; RAG has no user words", flush=True)
+        return False
+    (install or install_stt_worker)(stt_turns, handle)
+    print("q8 stt worker ready", flush=True)
+    return True
+
+
 def _parse(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="personaplex_server")
     p.add_argument("--host", default="127.0.0.1")
@@ -209,6 +286,9 @@ def main(argv: list[str] | None = None) -> None:
 
     install_sphn_stream_read_compat(sphn)
     install_recv_counter(sphn.OpusStreamReader)
+
+    show_rag_log_lines()
+    start_stt_worker_for_personaplex(args, os.environ)
 
     child_argv = [
         "moshi.server",

@@ -41,6 +41,7 @@ class VoicePanel(tk.Frame):
     def __init__(
         self, master: tk.Misc, *, on_back=None, on_menu=None, on_end=None, on_mic=None, on_mute=None, on_side=None,
         task_text=None, notice_feed=None, mic_connecting=None, connecting_percent=None, activity=None,
+        gpu_state=None, on_release=None,
     ) -> None:
         super().__init__(master, bg=COLORS["card"], width=PANEL_WIDTH, highlightbackground=COLORS["border"], highlightthickness=1)
         self._width = PANEL_WIDTH  # drawn width; the user may change it (launcher-shell-style R16)
@@ -55,6 +56,10 @@ class VoicePanel(tk.Frame):
         self._on_mute = on_mute
         # task_text() -> str | None (slice 5e): label for the greeting slot while a typed task runs.
         self._task_text = task_text
+        # R58: gpu_state() -> str | None is the line shown while models hold a card; on_release() frees it.
+        self._gpu_state = gpu_state
+        self._on_release = on_release
+        self._gpu_tick = 0
         # D17: notice_feed() -> (seq, latest notice, mic live). Polled on the UI thread each frame.
         self._notice_feed = notice_feed
         self._notice_seen = 0
@@ -119,6 +124,12 @@ class VoicePanel(tk.Frame):
             justify="center",
         )
         self._greeting.pack(pady=(0, 10))
+        self._gpu_line = tk.Label(
+            body, text="", font=FONT_SUBTITLE, bg=COLORS["card"], fg=COLORS["muted"],
+            wraplength=self._width - 40, justify="center", cursor="hand2",
+        )
+        self._gpu_line.pack()
+        self._bind_optional(self._gpu_line, self._on_release)
         tk.Frame(body, bg=COLORS["card"]).pack(expand=True)
 
     def _build_footer(self) -> None:
@@ -400,6 +411,18 @@ class VoicePanel(tk.Frame):
         if self._shown_connecting:
             self._refresh_visible_state()
 
+    def _sync_gpu_line(self) -> None:
+        """R58: show the line while models hold a card. Looked at about once a second."""
+        self._gpu_tick += 1
+        if not callable(self._gpu_state) or self._gpu_tick % 30 != 1:
+            return
+        try:
+            text = self._gpu_state() or ""
+            if str(self._gpu_line.cget("text")) != text:
+                self._gpu_line.configure(text=text)
+        except tk.TclError:
+            pass
+
     def _sync_notices(self) -> None:
         """D17: show each new controller notice; a notice while the mic is off also clears "listening"."""
         if not callable(self._notice_feed):
@@ -538,6 +561,7 @@ class VoicePanel(tk.Frame):
             pass
         try:
             self._sync_notices()
+            self._sync_gpu_line()
         except tk.TclError:
             pass
         try:

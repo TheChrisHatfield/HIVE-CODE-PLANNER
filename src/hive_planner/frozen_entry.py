@@ -6,12 +6,21 @@ import sys
 
 
 def run() -> int:
-    from hive_planner.runtime_paths import is_cli_invocation, is_portable_runtime, portable_app_root, strip_cli_dispatch_argv
+    from hive_planner import org_notice
     from hive_planner.notify import FROZEN_NOTICE_FLAG, run_notifier
+    from hive_planner.runtime_paths import (
+        is_cli_invocation,
+        is_portable_runtime,
+        portable_app_root,
+        strip_cli_dispatch_argv,
+    )
 
     # A popup needs none of the runtime setup below, and must not be read as a CLI command or open the app.
     if sys.argv[1:2] == [FROZEN_NOTICE_FLAG]:
         return run_notifier(sys.argv[2:])
+    if sys.argv[1:2] == [org_notice.FROZEN_FLAG]:
+        org_notice.main()
+        return 0
 
     if is_portable_runtime():
         from hive_planner.portable_runtime import ensure_portable_runtime

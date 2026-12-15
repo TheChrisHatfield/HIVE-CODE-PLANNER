@@ -1043,6 +1043,43 @@ def test_daily_budget_holds_across_slots_under_concurrent_senders(tmp_path):
     assert statuses.count("queued") == 19
 
 
+def test_daily_budget_zero_is_unlimited(tmp_path):
+    def sent(budget: int, sub: str) -> list[str]:
+        (tmp_path / sub).mkdir()
+        root = _cfg(tmp_path / sub, timing={"daily_wake_budget": budget, "wake_rate": 1000},
+                    slots=("w5", "b9"), wake_slots=("b9",))
+        for n in range(8):
+            pager.page(root, "b9", "w5", f"burst {n}")
+        return [r["status"] for _, r in pager._all_records(root)]
+
+    held = sent(3, "limited")
+    assert held.count("pending") == 3 and held.count("queued") == 5  # the limit bites ...
+    assert "queued" not in sent(0, "free")  # ... and 0 lifts it
+
+
+def test_daily_budget_rejects_negative_and_bool():
+    for bad in (-1, True):
+        with pytest.raises(pager.PagerError):
+            pager.parse_config({"timing": {"daily_wake_budget": bad}})
+    with pytest.raises(pager.PagerError):
+        pager.parse_config({"timing": {"wake_rate": 0}})  # only the daily budget takes 0
+
+
+def test_launcher_saves_daily_wake_budget(tmp_path):
+    from hive_planner import pager_onboard
+
+    root = _root(tmp_path)
+    kw = dict(self_join="request", prune_auto="safe", nest_enabled=False, nest_name=None)
+    pager_onboard.save_settings(root, daily_wake_budget=0, **kw)
+    assert pager.load_config(root)["timing"]["daily_wake_budget"] == 0
+    pager_onboard.save_settings(root, daily_wake_budget=500, **kw)
+    assert pager.load_config(root)["timing"]["daily_wake_budget"] == 500
+    pager_onboard.save_settings(root, **kw)  # None keeps it
+    assert pager.load_config(root)["timing"]["daily_wake_budget"] == 500
+    with pytest.raises(pager.PagerError):
+        pager_onboard.save_settings(root, daily_wake_budget=-3, **kw)
+
+
 def test_close_is_refused_and_names_a_corrupt_mailbox(tmp_path):
     root = _root(tmp_path)
     thread = pager.page(root, "w5", "b9", "hello")["thread"]

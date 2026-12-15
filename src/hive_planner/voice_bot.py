@@ -101,6 +101,8 @@ class VoiceBotError(Exception):
 # R36 / R37 (T051): the listen and converse layer. "moshi" is the default; "typed" keeps input typed.
 VOICE_LAYERS = ("moshi", "typed")
 SPEECH_CHILDREN = ("moshi_q8", "personaplex")
+# R55b: the keys of voice_moshi.BARGE_IN_PROFILES.
+INTERRUPT_SENSITIVITIES = ("off", "low", "normal", "high")  # R57: "off" for an open speaker
 MOSHI_DEFAULT_URL = "ws://127.0.0.1:8998/api/chat"
 
 
@@ -204,6 +206,8 @@ class VoiceBotConfig:
     # R53a (2026-12-08): Hive starts the loopback RAG LLM when it does not answer, with the operator's
     # LLAMA_SERVER_EXE and LLAMA_GGUF_PATH. False keeps the LLM operator-run (the R41 rule before that date).
     llm_autostart: bool = True
+    # R55b: how easily speech over the model cuts it off (voice_moshi.BARGE_IN_PROFILES).
+    interrupt_sensitivity: str = "normal"
     # R39 (M4a): MCP servers and tools Hive may call. Empty map means no MCP calls.
     # Each server must also exist in the project `.cursor/mcp.json` (see voice_mcp_gate).
     mcp_allowlist: dict[str, list[str]] = field(default_factory=dict)
@@ -284,6 +288,12 @@ class VoiceBotConfig:
             if f.name == "moshi_url":
                 if not isinstance(value, str) or not value.startswith(("ws://", "wss://")) or len(value) < 8:
                     raise VoiceBotError("voice_bot config 'moshi_url' must be a ws:// or wss:// URL")
+                continue
+            if f.name == "interrupt_sensitivity":
+                if value not in INTERRUPT_SENSITIVITIES:
+                    raise VoiceBotError(
+                        "voice_bot config 'interrupt_sensitivity' must be one of: off, low, normal, high"
+                    )
                 continue
             if f.name == "input_device":
                 if value is not None and (not isinstance(value, str) or not value.strip()):

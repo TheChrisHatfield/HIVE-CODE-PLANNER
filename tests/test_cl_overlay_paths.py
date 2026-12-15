@@ -14,13 +14,14 @@ def test_cl_overlay_doc_links_resolve_from_deploy_paths() -> None:
     contract = root / "docs" / "cl-spec-integration.md"
     assert contract.is_file()
 
+    deployed = root / ".cursor" / "plugins" / "hive-continual-learning"
     cases = (
-        (overlay / "README.md", "../../../../docs/cl-spec-integration.md"),
-        (overlay / "WORKFLOW.md", "../../../../docs/cl-spec-integration.md"),
-        (overlay / "agents" / "agents-memory-updater.md", "../../../../../docs/cl-spec-integration.md"),
-        (overlay / "skills" / "continual-learning" / "SKILL.md", "../../../../../../docs/cl-spec-integration.md"),
+        ("README.md", "../../../docs/cl-spec-integration.md"),
+        ("WORKFLOW.md", "../../../docs/cl-spec-integration.md"),
+        ("agents/agents-memory-updater.md", "../../../../docs/cl-spec-integration.md"),
+        ("skills/continual-learning/SKILL.md", "../../../../../docs/cl-spec-integration.md"),
     )
-    for doc_path, rel_link in cases:
-        text = doc_path.read_text(encoding="utf-8")
-        assert rel_link in text, f"{doc_path.name} missing expected link {rel_link!r}"
-        assert (doc_path.parent / rel_link).resolve() == contract.resolve()
+    for rel, rel_link in cases:
+        text = (overlay / rel).read_text(encoding="utf-8")
+        assert f"]({rel_link})" in text, f"{rel} missing expected link {rel_link!r}"
+        assert ((deployed / rel).parent / rel_link).resolve() == contract.resolve()

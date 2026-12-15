@@ -269,7 +269,7 @@ def test_continual_learning_stop_pops_notice_instead_of_chat_prompt(tmp_path: Pa
     assert "followup_message" not in result.stdout
     notice = json.loads(log.read_text(encoding="utf-8"))
     assert notice["title"] == "HIVE Planner"
-    assert notice["body"] == "Automated: continual learning is updating this repo's memory."
+    assert "has not been updated" in notice["body"] and "/continual-learning" in notice["body"]
     root = tmp_path.resolve()
     assert notice["repo"] == f"{root.name}  ·  {root.parent}"
     saved = json.loads((tmp_path / ".cursor" / "hooks" / "state" / "continual-learning.json").read_text(encoding="utf-8"))

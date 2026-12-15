@@ -19,7 +19,7 @@ import sys
 import traceback
 from pathlib import Path
 
-from hive_planner import pager
+from hive_planner import pager, pager_prune
 
 _CONSOLE_EVENTS = {0: "CTRL_C", 1: "CTRL_BREAK", 2: "CTRL_CLOSE", 5: "CTRL_LOGOFF", 6: "CTRL_SHUTDOWN"}
 _handler_ref = None  # keep the ctypes callback alive for the life of the process
@@ -213,8 +213,12 @@ def analyze(root: Path) -> dict:
         if valid != mailbox.stat().st_size:
             add("error", "torn_bytes", name, f"{mailbox.stat().st_size - valid} bytes after the last valid record")
         seqs = sorted(r["seq"] for r in records)
-        if seqs != list(range(1, len(seqs) + 1)):
-            add("error", "seq_gap", name, "sequence numbers are not contiguous")
+        # a number cleanup moved to history is not a lost one
+        lost = set(range(1, max(seqs, default=0) + 1)) - set(seqs) - pager_prune.moved_seqs(root, name)
+        if len(seqs) != len(set(seqs)):
+            add("error", "seq_gap", name, "a sequence number is used twice")
+        elif lost:
+            add("error", "seq_gap", name, f"{len(lost)} record(s) missing, from number {min(lost)}")
         latest = pager.latest_states(records)
         counts: dict[str, int] = {}
         for rec in latest.values():

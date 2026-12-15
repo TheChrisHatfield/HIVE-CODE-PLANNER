@@ -126,6 +126,11 @@ def resolve_continual_learning_overlay_path(source_root: Path) -> Path:
     primary = source_root.resolve() / "vendor" / "patches" / "continual-learning"
     if _continual_learning_overlay_complete(primary):
         return primary
+    # A checkout's own templates match its vendor/manifest.json. The copy bundled in a
+    # packaged app can be older, and would be stamped with the checkout's newer rev.
+    checkout = source_root.resolve() / "src" / "hive_planner" / "vendor_templates" / "continual-learning"
+    if _continual_learning_overlay_complete(checkout):
+        return checkout
     packaged = packaged_continual_learning_overlay_path()
     if _continual_learning_overlay_complete(packaged):
         return packaged
