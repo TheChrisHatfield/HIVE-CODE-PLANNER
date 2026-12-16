@@ -84,3 +84,6 @@ context-library/normalized/markdown/*.md
 context-library/normalized/metadata/*.json
 cartridge/source-context.md
 .hive/bug-hunt/owner.json
+
+# Private working folder: never published
+code-improvements/
