@@ -11,7 +11,8 @@ Specification still depends on the context the agent has when it writes. Hive Co
 
 The system passes the context to Spec Kit. Spec Kit writes the specification, the plan, and the tasks. The coding agent implements the tasks.
 
-** The coding agent implements the tasks. Alongside this pipeline, HIVE Code Planner introduces HIVE-pager and the HIVE Voice bot, turning agent coordination into a real-time conversation. Unlike traditional voice chat, which simply transcribes spoken prompts into text boxes, HIVE Voice lets you talk directly to your codebase like a teammate. You can discuss architecture, ask what an agent is currently doing, and step in to redirect or intervene mid-task using natural speech. Behind the scenes, HIVE-pager acts as the communication backbone between agents, routing context, handoffs, and your spoken interventions across an IDE-agnostic and model-agnostic workspace so multiple agents stay aligned without losing track of the plan.
+## Innovative Highlighted Features
+The coding agent implements the tasks. Alongside this pipeline, HIVE Code Planner introduces HIVE-pager and the HIVE Voice bot, turning agent coordination into a real-time conversation. Unlike traditional voice chat, which simply transcribes spoken prompts into text boxes, HIVE Voice lets you talk directly to your codebase like a teammate. You can discuss architecture, ask what an agent is currently doing, and step in to redirect or intervene mid-task using natural speech. Behind the scenes, HIVE-pager acts as the communication backbone between agents, routing context, handoffs, and your spoken interventions across an IDE-agnostic and model-agnostic workspace so multiple agents stay aligned without losing track of the plan.
 
 ## Getting started
 
